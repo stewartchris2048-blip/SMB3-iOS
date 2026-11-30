@@ -39,6 +39,10 @@ inputs to produce `trace.bin`, then `make gen` again.
 WASD move, K/Space jump, J/Left Shift run, Enter start, Backspace select.
 Player 2: arrows + Num 2/Num 1. Controllers: pad 1 = P1, pad 2 = P2.
 
+## Download
+The public installer is on the **Releases** page and in [`installer/`](installer). It contains no game code:
+you pick your own ROM, it checks it and installs the game. See [installer/README.md](installer/README.md).
+
 ## Setup program
 After `make windows`, run `make windows` in `setup/` to build `setup/build/SMB3-Setup.exe`.
 It embeds your build, so it's for your own PC only.

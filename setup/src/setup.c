@@ -407,14 +407,23 @@ static void check_smb3(Source *s) {
         CK.verdict = V_OK;
         snprintf(CK.headline, sizeof CK.headline, "Super Mario Bros. 3  -  NES  -  USA  -  Rev 1");
         snprintf(CK.line[1], sizeof CK.line[1], "%s bytes  -  mapper 4 (MMC3)  -  256 KB PRG + 128 KB CHR", sz);
+#ifdef INTERP_ONLY
+        snprintf(CK.line[2], sizeof CK.line[2], "CRC-32 %08X  -  exact match", bcrc);
+#else
         snprintf(CK.line[2], sizeof CK.line[2], "CRC-32 %08X  -  exact match for the recompiled code", bcrc);
+#endif
         snprintf(CK.line[3], sizeof CK.line[3], "Ready to install the native PC edition.");
     } else if (bestScore == 2) {
         CK.verdict = V_WARN;
         snprintf(CK.headline, sizeof CK.headline, "Super Mario Bros. 3  -  other revision or region");
         snprintf(CK.line[1], sizeof CK.line[1], "CRC-32 %08X (the recompiled code was built from %08X, USA Rev 1)", bcrc, SMB3_CRC);
+#ifdef INTERP_ONLY
+        snprintf(CK.line[2], sizeof CK.line[2], "This build runs the game through its built-in 6502 interpreter, so other");
+        snprintf(CK.line[3], sizeof CK.line[3], "revisions play exactly the same way.");
+#else
         snprintf(CK.line[2], sizeof CK.line[2], "It will still play, in compatibility mode: the built-in interpreter runs");
         snprintf(CK.line[3], sizeof CK.line[3], "all of the code instead of the recompiled version. Same game, a bit slower.");
+#endif
     } else {
         CK.verdict = V_BAD;
         snprintf(CK.headline, sizeof CK.headline, "This isn't Super Mario Bros. 3");
