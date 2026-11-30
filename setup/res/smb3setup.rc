@@ -1,0 +1,20 @@
+1 ICON "smb3.ico"
+1 24 "setup.manifest"
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "FileDescription", "Super Mario Bros. 3 - native PC edition setup"
+   VALUE "ProductName", "Super Mario Bros. 3 native"
+   VALUE "FileVersion", "1.0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END

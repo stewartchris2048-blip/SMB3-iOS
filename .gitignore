@@ -1,0 +1,25 @@
+# game files and anything generated from them - never commit these
+*.nes
+*.NES
+*.zip
+*.7z
+*.iso
+*.exe
+*.EXE
+*.DRV
+*.DIG
+*.DAT
+*.pak
+*.wav
+*.WAV
+gen/native/
+gen_dbg/
+work/
+trace.bin
+build/
+setup/art/*.rgb
+setup/art/*.rgba
+setup/art/*.png
+__pycache__/
+*.log
+*.ini
