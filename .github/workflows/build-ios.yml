@@ -1,4 +1,4 @@
-name: Build SMB3 iOS v0.1.0
+name: Build SMB3 iOS v0.1.1
 
 on:
   workflow_dispatch:
@@ -127,6 +127,8 @@ jobs:
 
       - name: Configure iPhone device ARM64 build
         run: |
+          set -o pipefail
+          mkdir -p diagnostics
           cmake -S . -B build-ios -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
@@ -134,31 +136,108 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO 2>&1 | tee diagnostics/configure.log
 
       - name: Compile and link
-        run: cmake --build build-ios --target SMB3CompileProbe --parallel 4
+        run: |
+          set -o pipefail
+          mkdir -p diagnostics
+          cmake --build build-ios --target SMB3CompileProbe --parallel 4 2>&1 | tee diagnostics/compile.log
 
       - name: Verify ARM64 iOS executable
+        shell: bash
         run: |
-          set -eu
+          set -Eeuo pipefail
+          mkdir -p diagnostics
+          exec > >(tee -a diagnostics/build-report.txt) 2>&1
+          trap 'echo "::error::Verification failed at line $LINENO: $BASH_COMMAND"' ERR
           BIN=build-ios/SMB3CompileProbe
-          test -s "$BIN"
-          mkdir -p output
-          file "$BIN" | tee output/build-report.txt
-          test "$(lipo -archs "$BIN")" = arm64
-          xcrun vtool -show-build "$BIN" | tee -a output/build-report.txt
-          xcrun vtool -show-build "$BIN" | grep -E 'platform[[:space:]]+IOS([[:space:]]|$)'
-          otool -L "$BIN" | tee -a output/build-report.txt
-          git rev-parse HEAD >> output/build-report.txt
-          cp "$BIN" output/
-          cp LICENSE output/UPSTREAM-LICENSE.txt
-          cp ios-sdl2/LICENSE.txt output/SDL2-LICENSE.txt
-          printf '\nSynthetic test fixture only. This executable is not a playable SMB3 port or installable IPA.\n' >> output/build-report.txt
+          echo "Checking executable: $BIN"
+          test -s "$BIN" || { echo "::error::Missing or empty executable: $BIN"; exit 1; }
+          file "$BIN"
+          echo "Architectures:"
+          lipo -archs "$BIN"
+          echo "Build metadata:"
+          xcrun vtool -show-build "$BIN"
+          echo "Linked libraries:"
+          otool -L "$BIN"
+          echo "Commit:"
+          git rev-parse HEAD
+          # Validate the actual Mach-O header, not vtool's display text.
+          python3 - "$BIN" <<'PY'
+          import struct
+          import sys
+          from pathlib import Path
+
+          data = Path(sys.argv[1]).read_bytes()
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit('::error::' + message)
+
+          require(len(data) >= 32, 'Mach-O header truncated')
+          magic, cpu, subtype, kind, ncmds, size, flags, reserved = struct.unpack_from('<8I', data)
+          require(magic == 0xfeedfacf, 'Expected a thin little-endian 64-bit Mach-O')
+          require(cpu == 0x0100000c, f'Expected ARM64, got CPU type {cpu:#x}')
+          require(kind == 2, f'Expected executable, got Mach-O file type {kind}')
+          require(size <= len(data) - 32 and ncmds <= size // 8, 'Invalid load command area')
+          pos = 32
+          end = pos + size
+          platforms = []
+          for i in range(ncmds):
+              require(pos + 8 <= end, 'Truncated load command')
+              cmd, cmdsize = struct.unpack_from('<II', data, pos)
+              require(cmdsize >= 8 and cmdsize % 8 == 0 and pos + cmdsize <= end, 'Invalid load command size')
+              if cmd == 0x32:  # LC_BUILD_VERSION
+                  require(cmdsize >= 24, 'Truncated LC_BUILD_VERSION')
+                  platform, minos, sdk, ntools = struct.unpack_from('<4I', data, pos + 8)
+                  require(24 + ntools * 8 <= cmdsize, 'Truncated build tool list')
+                  platforms.append(platform)
+                  print(f'Platform ID: {platform}; minimum OS: {minos >> 16}.{(minos >> 8) & 255}.{minos & 255}')
+              pos += cmdsize
+          require(pos == end, 'Load command size mismatch')
+          require(platforms == [2], f'Expected iOS device platform 2, got {platforms}')
+          print('PASS: native ARM64 iOS device executable (not simulator or macOS).')
+          PY
+
+      - name: Package verified executable and licenses
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p output diagnostics
+          exec > >(tee -a diagnostics/package-report.txt) 2>&1
+          trap 'echo "::error::Packaging failed at line $LINENO: $BASH_COMMAND"' ERR
+          copy_license() {
+            local root="$1" dest="$2" candidate
+            for candidate in LICENSE LICENSE.txt LICENSE.md COPYING COPYING.txt; do
+              if [[ -s "$root/$candidate" ]]; then
+                echo "Copying $root/$candidate to $dest"
+                cp "$root/$candidate" "$dest"
+                return 0
+              fi
+            done
+            echo "::error::No license file found in $root"
+            ls -la "$root"
+            return 1
+          }
+          copy_license . output/UPSTREAM-LICENSE.txt
+          copy_license ios-sdl2 output/SDL2-LICENSE.txt
+          cp build-ios/SMB3CompileProbe output/SMB3CompileProbe
+          cp diagnostics/build-report.txt output/build-report.txt
+          printf '\nSynthetic test fixture only. Not a playable SMB3 port or installable IPA.\n' >> output/build-report.txt
+          ls -lh output
+          echo "PASS: packaging complete."
 
       - name: Upload compile probe and report
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.1.0-ARM64-probe
+          name: SMB3-iOS-v0.1.1-ARM64-probe
           path: output/
           if-no-files-found: error
+
+      - name: Upload diagnostics even if verification fails
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: SMB3-iOS-v0.1.1-diagnostics
+          path: diagnostics/
+          if-no-files-found: ignore
