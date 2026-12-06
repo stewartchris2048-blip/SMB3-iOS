@@ -1,4 +1,4 @@
-name: Build SMB3 iOS v0.2.0
+name: Build SMB3 iOS v0.2.1
 
 on:
   workflow_dispatch:
@@ -136,7 +136,7 @@ jobs:
               FILE *log = fopen(ios_log_path, "w");
               if (!log) return 0;
               fclose(log);
-              ios_note("SMB3-iOS v0.2.0: entered SDL main");
+              ios_note("SMB3-iOS v0.2.1: entered SDL main");
               const char *folders[] = {"ROMs", "Saves", "Mods", "Textures", "Settings"};
               int ok = 1;
               for (size_t i = 0; i < sizeof folders / sizeof folders[0]; ++i) {
@@ -146,7 +146,7 @@ jobs:
               snprintf(path, sizeof path, "%s/README.txt", docs);
               FILE *f = fopen(path, "w");
               if (f) {
-                  fputs("SMB3-iOS v0.2.0 boot test\n"
+                  fputs("SMB3-iOS v0.2.1 boot test\n"
                         "No commercial game data is bundled.\n"
                         "ROMs is reserved for future import.\n"
                         "Green panel = runtime and storage tests passed.\n"
@@ -241,9 +241,45 @@ jobs:
           print('Boot probe inserted; desktop engine remains compiled.')
           PY
 
-      - name: Fetch SDL2
+      - name: Download and verify SDL2 source archive
+        shell: bash
         run: |
-          git clone --depth 1 --branch release-2.32.10 https://github.com/libsdl-org/SDL.git ios-sdl2
+          set -Eeuo pipefail
+          mkdir -p diagnostics
+          {
+            version=2.32.10
+            archive="SDL2-${version}.tar.gz"
+            expected=5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165
+            downloaded=0
+            for url in \
+              "https://www.libsdl.org/release/${archive}" \
+              "https://github.com/libsdl-org/SDL/releases/download/release-${version}/${archive}"; do
+              echo "Downloading SDL2 from: $url"
+              rm -f "$archive"
+              if curl --fail --location --show-error --silent \
+                --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 180 \
+                --output "$archive" "$url"; then
+                if printf '%s  %s\n' "$expected" "$archive" | shasum -a 256 -c -; then
+                  downloaded=1
+                  break
+                fi
+                echo "Archive checksum did not match; trying next source."
+              else
+                echo "Download failed; trying next source."
+              fi
+            done
+            if [[ "$downloaded" != 1 ]]; then
+              echo "::error::Unable to download a verified SDL2 ${version} source archive from either server."
+              exit 1
+            fi
+            mkdir -p ios-sdl2
+            tar -xzf "$archive" -C ios-sdl2 --strip-components=1
+            test -s ios-sdl2/CMakeLists.txt
+            test -s ios-sdl2/include/SDL.h
+            test -s ios-sdl2/include/SDL_version.h
+            grep -E '^#define SDL_(MAJOR_VERSION|MINOR_VERSION|PATCHLEVEL)' ios-sdl2/include/SDL_version.h
+            echo "SDL2 source verified and extracted."
+          } 2>&1 | tee diagnostics/sdl-download.log
 
       - name: Create iOS CMake project
         run: |
@@ -382,7 +418,7 @@ jobs:
       - name: Upload compile probe and report
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.2.0-ARM64-probe
+          name: SMB3-iOS-v0.2.1-ARM64-probe
           path: output/
           if-no-files-found: error
 
@@ -404,8 +440,8 @@ jobs:
               'CFBundleIdentifier': 'com.smb3.nativeios',
               'CFBundleName': 'SMB3-iOS',
               'CFBundleDisplayName': 'SMB3-iOS',
-              'CFBundleVersion': '3',
-              'CFBundleShortVersionString': '0.2.0',
+              'CFBundleVersion': '4',
+              'CFBundleShortVersionString': '0.2.1',
               'CFBundlePackageType': 'APPL',
               'CFBundleInfoDictionaryVersion': '6.0',
               'CFBundleSupportedPlatforms': ['iPhoneOS'],
@@ -425,15 +461,15 @@ jobs:
           Path('Payload/SMB3.app/Info.plist').write_bytes(plistlib.dumps(plist))
           PY
           plutil -lint Payload/SMB3.app/Info.plist
-          zip -q -r SMB3-iOS-v0.2.0.ipa Payload
-          unzip -t SMB3-iOS-v0.2.0.ipa
-          ls -lh SMB3-iOS-v0.2.0.ipa
+          zip -q -r SMB3-iOS-v0.2.1.ipa Payload
+          unzip -t SMB3-iOS-v0.2.1.ipa
+          ls -lh SMB3-iOS-v0.2.1.ipa
 
       - name: Upload boot-test IPA
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.2.0-IPA
-          path: SMB3-iOS-v0.2.0.ipa
+          name: SMB3-iOS-v0.2.1-IPA
+          path: SMB3-iOS-v0.2.1.ipa
           if-no-files-found: error
 
       - name: Record build outputs for troubleshooting
@@ -452,6 +488,6 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.2.0-diagnostics
+          name: SMB3-iOS-v0.2.1-diagnostics
           path: diagnostics/
           if-no-files-found: ignore
