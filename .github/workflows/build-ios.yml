@@ -1,0 +1,164 @@
+name: Build SMB3 iOS v0.1.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout SMB3 source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Verify upstream source and tools
+        run: |
+          set -eu
+          git rev-parse HEAD
+          for f in src/nes.c src/main.c src/frontend.c src/icon.c src/nes.h tools/ops6502.py tools/lift6502.py; do
+            test -f "$f" || { echo "Missing upstream file: $f"; exit 1; }
+          done
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          cmake --version
+          python3 --version
+          command -v ninja >/dev/null || brew install ninja
+
+      - name: Generate original synthetic compile fixture (no commercial ROM)
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          root = Path('ios-compile-fixture')
+          root.mkdir(exist_ok=True)
+          # iNES header: mapper 4, two 16 KiB PRG units, one 8 KiB CHR unit.
+          header = b'NES\x1a' + bytes([2, 1, 0x40, 0]) + bytes(8)
+          prg = bytearray(32768)
+          # Original three-byte test program: JMP $E000, in fixed last bank.
+          prg[-8192:-8189] = bytes([0x4c, 0x00, 0xe0])
+          # NMI, RESET and IRQ vectors all point to the test loop.
+          prg[-6:] = bytes([0x00, 0xe0]) * 3
+          (root / 'test.nes').write_bytes(header + prg + bytes(8192))
+          (root / 'trace.bin').write_bytes(bytes(4 * 64 * 8192 // 8))
+          print('Created synthetic mapper-4 fixture; no Nintendo data used.')
+          PY
+          mkdir -p gen/native
+          python3 tools/ops6502.py gen/cpu_interp.inc
+          python3 tools/lift6502.py ios-compile-fixture/test.nes ios-compile-fixture/trace.bin gen/native
+          test -s gen/cpu_interp.inc
+          test -s gen/native/native_table.c
+          test -s gen/native/nf_3_03.c
+          ls -lh gen/native
+
+      - name: Replace desktop shell-based ROM scanning
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          p = Path('src/main.c')
+          s = p.read_text()
+          anchor = '#else\n    {\n        char cmd[2200];'
+          if s.count(anchor) != 1:
+              raise SystemExit('Upstream ROM scanner changed; inspect src/main.c before patching.')
+          start = s.index(anchor)
+          end = s.index('#endif', start)
+          replacement = r'''#else
+              {
+                  DIR *folder = opendir(dir[0] ? dir : ".");
+                  if (folder) {
+                      struct dirent *entry;
+                      while ((entry = readdir(folder)) != NULL) {
+                          const char *name = entry->d_name;
+                          size_t n = strlen(name);
+                          if (n < 4 || strcasecmp(name + n - 4, ".nes")) continue;
+                          char path[2048];
+                          size_t d = strlen(dir);
+                          const char *sep = d && dir[d - 1] != '/' ? "/" : "";
+                          int len = snprintf(path, sizeof path, "%s%s%s", dir, sep, name);
+                          if (len < 0 || (size_t)len >= sizeof path) continue;
+                          uint8_t *data = read_file(path, size);
+                          if (data && nes_load(data, *size)) {
+                              closedir(folder);
+                              return data;
+                          }
+                          free(data);
+                      }
+                      closedir(folder);
+                  }
+              }
+          '''
+          s = s[:start] + replacement + s[end:]
+          s = '#ifndef _WIN32\n#include <dirent.h>\n#include <strings.h>\n#endif\n' + s
+          p.write_text(s)
+          print('ROM scan uses directory APIs instead of launching a shell.')
+          PY
+
+      - name: Fetch SDL2
+        run: |
+          git clone --depth 1 --branch release-2.32.10 https://github.com/libsdl-org/SDL.git ios-sdl2
+
+      - name: Create iOS CMake project
+        run: |
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.21)
+          project(SMB3IOS LANGUAGES C CXX OBJC OBJCXX)
+          set(CMAKE_C_STANDARD 11)
+          set(CMAKE_C_EXTENSIONS ON)
+          set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+          set(SDL_STATIC ON CACHE BOOL "" FORCE)
+          set(SDL_TEST OFF CACHE BOOL "" FORCE)
+          set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+          set(SDL2_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+          add_subdirectory(ios-sdl2 sdl2-build)
+          file(GLOB LIFTED CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gen/native/*.c")
+          if(NOT LIFTED)
+            message(FATAL_ERROR "No generated native C files")
+          endif()
+          add_executable(SMB3CompileProbe
+            src/nes.c src/main.c src/frontend.c src/icon.c ${LIFTED})
+          target_include_directories(SMB3CompileProbe PRIVATE src)
+          target_compile_options(SMB3CompileProbe PRIVATE -fwrapv -fno-strict-aliasing)
+          target_link_libraries(SMB3CompileProbe PRIVATE SDL2::SDL2main SDL2::SDL2-static m)
+          target_link_options(SMB3CompileProbe PRIVATE -Wl,-ObjC)
+          EOF
+
+      - name: Configure iPhone device ARM64 build
+        run: |
+          cmake -S . -B build-ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+
+      - name: Compile and link
+        run: cmake --build build-ios --target SMB3CompileProbe --parallel 4
+
+      - name: Verify ARM64 iOS executable
+        run: |
+          set -eu
+          BIN=build-ios/SMB3CompileProbe
+          test -s "$BIN"
+          mkdir -p output
+          file "$BIN" | tee output/build-report.txt
+          test "$(lipo -archs "$BIN")" = arm64
+          xcrun vtool -show-build "$BIN" | tee -a output/build-report.txt
+          xcrun vtool -show-build "$BIN" | grep -E 'platform[[:space:]]+IOS([[:space:]]|$)'
+          otool -L "$BIN" | tee -a output/build-report.txt
+          git rev-parse HEAD >> output/build-report.txt
+          cp "$BIN" output/
+          cp LICENSE output/UPSTREAM-LICENSE.txt
+          cp ios-sdl2/LICENSE.txt output/SDL2-LICENSE.txt
+          printf '\nSynthetic test fixture only. This executable is not a playable SMB3 port or installable IPA.\n' >> output/build-report.txt
+
+      - name: Upload compile probe and report
+        uses: actions/upload-artifact@v4
+        with:
+          name: SMB3-iOS-v0.1.0-ARM64-probe
+          path: output/
+          if-no-files-found: error
