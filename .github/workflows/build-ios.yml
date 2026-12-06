@@ -1,4 +1,4 @@
-name: Build SMB3 iOS v0.3.0
+name: Build SMB3 iOS v0.3.1
 
 on:
   workflow_dispatch:
@@ -70,7 +70,7 @@ jobs:
               if(!mkdir_ok(path)) return 0;
               snprintf(logpath,sizeof logpath,"%s/Logs/startup.log",docs);
               FILE *f=fopen(logpath,"w"); if(f) fclose(f);
-              note("SMB3-iOS v0.3.0: interpreter compatibility test");
+              note("SMB3-iOS v0.3.1: interpreter compatibility test");
               const char *folders[]={"ROMs","Saves","Mods","Textures","Settings"};
               for(size_t i=0;i<sizeof folders/sizeof folders[0];i++){
                   snprintf(path,sizeof path,"%s/%s",docs,folders[i]);
@@ -79,38 +79,63 @@ jobs:
               snprintf(romdir,sizeof romdir,"%s/ROMs",docs);
               snprintf(path,sizeof path,"%s/README.txt",docs);
               f=fopen(path,"w");
-              if(f){fputs("SMB3-iOS v0.3.0\nCopy one personally dumped SMB3 .nes file to ROMs. Keep its filename.\nThis test uses the original project's CPU interpreter, not recompiled game code.\nTap the game screen to send Start. Other touch controls are planned.\nLogs/startup.log contains diagnostics.\nSaves, Mods, Textures and Settings are reserved.\n",f);fclose(f);}
+              if(f){fputs("SMB3-iOS v0.3.1\nCopy one personally dumped SMB3 .nes file to ROMs. Keep its filename.\nThis test uses the original project's CPU interpreter, not recompiled game code.\nTap the game screen to send Start. Other touch controls are planned.\nLogs/startup.log contains diagnostics.\nSaves, Mods, Textures and Settings are reserved.\n",f);fclose(f);}
               note("Storage ready"); return 1;
           }
-          /* Validate the standard iNES cartridge layout for SMB3, not just the extension.
-             This is a structural check; it does not authenticate the game or its revision. */
-          static uint8_t *read_candidate(const char *path, long *size) {
+          /* Accept compatible iNES and NES 2.0 cartridge layouts. The original file is never modified. */
+          static const char *check_header(const uint8_t h[16], long length) {
+              if(memcmp(h,"NES\x1a",4)) return "Missing NES magic bytes";
+              int format=h[7]&0x0c;
+              int nes2=format==8;
+              if(format!=0 && !nes2) return "Unrecognized header version";
+              if(h[7]&3) return "Not a standard NES console image";
+              unsigned mapper=(h[6]>>4)|(h[7]&0xf0);
+              if(nes2) mapper|=(unsigned)(h[8]&15)<<8;
+              if(mapper!=4) return "Expected mapper 4 (MMC3)";
+              if(nes2 && (h[8]>>4)!=0) return "Unsupported MMC3 submapper";
+              if(nes2 && h[9]!=0) return "Unsupported extended ROM sizes";
+              if(h[4]!=16 || h[5]!=16) return "Expected 256 KiB PRG and 128 KiB CHR";
+              if(h[6]&8) return "Four-screen mirroring not supported";
+              if(h[6]&4) return "Trainer not supported by this runtime";
+              if(nes2 && (h[14]&3)) return "Miscellaneous ROM data not supported";
+              if(length!=16+16*16384L+16*8192L) return "Unexpected ROM file length";
+              return NULL;
+          }
+          static uint8_t *read_candidate(const char *path, long *size, char *diag, size_t cap) {
               struct stat st;
-              if(stat(path,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<16 || st.st_size>1024*1024) return NULL;
-              FILE *f=fopen(path,"rb"); if(!f)return NULL;
+              if(stat(path,&st)!=0 || !S_ISREG(st.st_mode)) {snprintf(diag,cap,"Cannot stat regular file: %s",path);return NULL;}
+              if(st.st_size<16 || st.st_size>1024*1024) {snprintf(diag,cap,"Unsupported file length: %lld",(long long)st.st_size);return NULL;}
+              FILE *f=fopen(path,"rb"); if(!f){snprintf(diag,cap,"Cannot open ROM: %s",strerror(errno));return NULL;}
               uint8_t h[16];
-              if(fread(h,1,16,f)!=16 || memcmp(h,"NES\x1a",4) || ((h[6]>>4)|(h[7]&0xf0))!=4 || (h[7]&0x0c)==8 || h[4]!=16 || h[5]!=16 || (h[6]&8)) {fclose(f);return NULL;}
-              long expected=16+((h[6]&4)?512:0)+16*16384L+16*8192L;
-              if(st.st_size!=expected || fseek(f,0,SEEK_SET)!=0){fclose(f);return NULL;}
+              if(fread(h,1,16,f)!=16){fclose(f);snprintf(diag,cap,"Cannot read ROM header");return NULL;}
+              const char *reason=check_header(h,(long)st.st_size);
+              snprintf(diag,cap,"%s; size=%lld; header=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",reason?reason:((h[7]&12)==8?"Compatible NES 2.0 header":"Compatible iNES header"),(long long)st.st_size,h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7],h[8],h[9],h[10],h[11],h[12],h[13],h[14],h[15]);
+              if(reason){fclose(f);return NULL;}
+              long expected=(long)st.st_size;
+              if(fseek(f,0,SEEK_SET)!=0){fclose(f);snprintf(diag,cap,"Cannot seek ROM");return NULL;}
               uint8_t *p=malloc((size_t)expected);
-              if(!p || fread(p,1,(size_t)expected,f)!=(size_t)expected){free(p);fclose(f);return NULL;}
+              if(!p || fread(p,1,(size_t)expected,f)!=(size_t)expected){free(p);fclose(f);snprintf(diag,cap,"Cannot read complete ROM");return NULL;}
               fclose(f); *size=expected; return p;
           }
           /* 0 = no file, 1 = ready, 2 = invalid file(s), 3 = multiple candidates, 4 = folder error */
           static int scan(uint8_t **out,long *size,char *name,size_t capacity) {
               DIR *d=opendir(romdir); if(!d)return 4;
               struct dirent *e; uint8_t *chosen=NULL; int count=0, seen=0; long chosen_size=0;
+              static char last_report[1024]; char report[1024]={0};
               while((e=readdir(d))!=NULL){
                   size_t n=strlen(e->d_name);
                   if(e->d_name[0]=='.'||n<4||strcasecmp(e->d_name+n-4,".nes"))continue;
                   seen++; char path[8192]; long len=0;
                   int k=snprintf(path,sizeof path,"%s/%s",romdir,e->d_name);
                   if(k<0 || (size_t)k>=sizeof path)continue;
-                  uint8_t *p=read_candidate(path,&len); if(!p)continue;
+                  char detail[512]; uint8_t *p=read_candidate(path,&len,detail,sizeof detail);
+                  if(!report[0])snprintf(report,sizeof report,"%.200s: %s",e->d_name,detail);
+                  if(!p)continue;
                   count++;
                   if(count==1){chosen=p;chosen_size=len;snprintf(name,capacity,"%s",e->d_name);}else free(p);
               }
               closedir(d);
+              if(strcmp(last_report,report)){if(report[0])note(report);snprintf(last_report,sizeof last_report,"%s",report);}
               if(count!=1){free(chosen);return count>1?3:seen?2:0;}
               *out=chosen;*size=chosen_size;return 1;
           }
@@ -130,8 +155,8 @@ jobs:
           }
           static void wait_image(SDL_Texture *t,int state){
               for(int i=0;i<UIW*UIH;i++)ui[i]=0xff0f1623;
-              text_center(32,"SMB3-iOS v0.3.0");
-              text_center(66,state==2?"ROM format not supported":state==3?"More than one compatible ROM":state==4?"Storage error - see startup.log":"Waiting for your SMB3 ROM");
+              text_center(32,"SMB3-iOS v0.3.1");
+              text_center(66,state==2?"ROM rejected - see startup.log":state==3?"More than one compatible ROM":state==4?"Storage error - see startup.log":"Waiting for your SMB3 ROM");
               text_center(112,"Files > On My iPhone");text_center(134,"SMB3-iOS > ROMs");
               text_center(166,"Copy one original SMB3 .nes file");text_center(188,"No renaming needed");
               text_center(232,"Compatibility test - auto scanning");
@@ -180,7 +205,7 @@ jobs:
                               nes_reset();loaded=1;next=(double)now;
                               if(SDL_InitSubSystem(SDL_INIT_AUDIO)==0){SDL_AudioSpec want={0};want.freq=44100;want.format=AUDIO_S16SYS;want.channels=2;want.samples=1024;audio=SDL_OpenAudioDevice(NULL,0,&want,NULL,0);if(audio){SDL_PauseAudioDevice(audio,0);note("Audio device opened");}else note(SDL_GetError());}
                               else note(SDL_GetError());
-                          }else{free(rom);rom=NULL;result=2;}}
+                          }else{note("Runtime nes_load rejected validated ROM");free(rom);rom=NULL;result=2;}}
                           if(!loaded&&result!=state){state=result;wait_image(status,state);note(state==0?"Waiting for ROM":state==2?"Invalid cartridge layout":state==3?"Multiple ROMs": "Storage error");}
                       }
                       if(!loaded){present(r,status,UIW,UIH,0);SDL_Delay(25);continue;}
@@ -372,7 +397,7 @@ jobs:
       - name: Upload executable and report
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.3.0-ARM64-probe
+          name: SMB3-iOS-v0.3.1-ARM64-probe
           path: output/
           if-no-files-found: error
 
@@ -393,8 +418,8 @@ jobs:
               'CFBundleIdentifier': 'com.smb3.nativeios',
               'CFBundleName': 'SMB3-iOS',
               'CFBundleDisplayName': 'SMB3-iOS',
-              'CFBundleVersion': '5',
-              'CFBundleShortVersionString': '0.3.0',
+              'CFBundleVersion': '6',
+              'CFBundleShortVersionString': '0.3.1',
               'CFBundlePackageType': 'APPL',
               'CFBundleInfoDictionaryVersion': '6.0',
               'CFBundleSupportedPlatforms': ['iPhoneOS'],
@@ -414,15 +439,15 @@ jobs:
           Path('Payload/SMB3.app/Info.plist').write_bytes(plistlib.dumps(plist))
           PY
           plutil -lint Payload/SMB3.app/Info.plist
-          zip -q -r SMB3-iOS-v0.3.0.ipa Payload
-          unzip -t SMB3-iOS-v0.3.0.ipa
-          ls -lh SMB3-iOS-v0.3.0.ipa
+          zip -q -r SMB3-iOS-v0.3.1.ipa Payload
+          unzip -t SMB3-iOS-v0.3.1.ipa
+          ls -lh SMB3-iOS-v0.3.1.ipa
 
       - name: Upload compatibility IPA
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.3.0-IPA
-          path: SMB3-iOS-v0.3.0.ipa
+          name: SMB3-iOS-v0.3.1-IPA
+          path: SMB3-iOS-v0.3.1.ipa
           if-no-files-found: error
 
       - name: Record build outputs for troubleshooting
@@ -441,6 +466,6 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.3.0-diagnostics
+          name: SMB3-iOS-v0.3.1-diagnostics
           path: diagnostics/
           if-no-files-found: ignore
