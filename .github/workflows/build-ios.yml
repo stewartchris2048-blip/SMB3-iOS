@@ -1,4 +1,4 @@
-name: Build SMB3 iOS v0.3.1
+name: Build SMB3 iOS v0.4.0
 
 on:
   workflow_dispatch:
@@ -70,7 +70,7 @@ jobs:
               if(!mkdir_ok(path)) return 0;
               snprintf(logpath,sizeof logpath,"%s/Logs/startup.log",docs);
               FILE *f=fopen(logpath,"w"); if(f) fclose(f);
-              note("SMB3-iOS v0.3.1: interpreter compatibility test");
+              note("SMB3-iOS v0.4.0: interpreter compatibility test");
               const char *folders[]={"ROMs","Saves","Mods","Textures","Settings"};
               for(size_t i=0;i<sizeof folders/sizeof folders[0];i++){
                   snprintf(path,sizeof path,"%s/%s",docs,folders[i]);
@@ -79,7 +79,7 @@ jobs:
               snprintf(romdir,sizeof romdir,"%s/ROMs",docs);
               snprintf(path,sizeof path,"%s/README.txt",docs);
               f=fopen(path,"w");
-              if(f){fputs("SMB3-iOS v0.3.1\nCopy one personally dumped SMB3 .nes file to ROMs. Keep its filename.\nThis test uses the original project's CPU interpreter, not recompiled game code.\nTap the game screen to send Start. Other touch controls are planned.\nLogs/startup.log contains diagnostics.\nSaves, Mods, Textures and Settings are reserved.\n",f);fclose(f);}
+              if(f){fputs("SMB3-iOS v0.4.0\nCopy one personally dumped SMB3 .nes file to ROMs. Keep its filename.\nThis test uses the original project's CPU interpreter, not recompiled game code.\nUse the on-screen D-pad, A, B, Start and Select. Hold multiple buttons together.\nLogs/startup.log contains diagnostics.\nSaves, Mods, Textures and Settings are reserved.\n",f);fclose(f);}
               note("Storage ready"); return 1;
           }
           /* Accept compatible iNES and NES 2.0 cartridge layouts. The original file is never modified. */
@@ -155,7 +155,7 @@ jobs:
           }
           static void wait_image(SDL_Texture *t,int state){
               for(int i=0;i<UIW*UIH;i++)ui[i]=0xff0f1623;
-              text_center(32,"SMB3-iOS v0.3.1");
+              text_center(32,"SMB3-iOS v0.4.0");
               text_center(66,state==2?"ROM rejected - see startup.log":state==3?"More than one compatible ROM":state==4?"Storage error - see startup.log":"Waiting for your SMB3 ROM");
               text_center(112,"Files > On My iPhone");text_center(134,"SMB3-iOS > ROMs");
               text_center(166,"Copy one original SMB3 .nes file");text_center(188,"No renaming needed");
@@ -170,10 +170,180 @@ jobs:
               dst.x=(W-dst.w)/2;dst.y=(H-dst.h)/2;
               SDL_SetRenderDrawColor(r,0,0,0,255);SDL_RenderClear(r);SDL_RenderCopy(r,t,NULL,&dst);SDL_RenderPresent(r);
           }
+          /* Touch UI is drawn independently of the integer-scaled NES framebuffer. */
+          enum { PAD_A=1, PAD_B=2, PAD_SELECT=4, PAD_START=8,
+                 PAD_UP=16, PAD_DOWN=32, PAD_LEFT=64, PAD_RIGHT=128 };
+          #define PANEL_W 152
+          #define PANEL_H 248
+          #define PANEL_SCALE 2
+          #define PANEL_PW (PANEL_W*PANEL_SCALE)
+          #define PANEL_PH (PANEL_H*PANEL_SCALE)
+          typedef struct { SDL_Rect game, side[2]; int w,h; } ControlLayout;
+          static ControlLayout layout;
+          static SDL_Texture *panel_tex[2];
+          static uint32_t panel_pixels[PANEL_PW*PANEL_PH];
+          static int panel_last[2]={-1,-1};
+          typedef struct { int active; SDL_TouchID device; SDL_FingerID finger; unsigned mask; } TouchSlot;
+          static TouchSlot touches[16];
+          static unsigned tap_mask=0, mouse_mask=0;
+          static int mouse_down=0;
+          static int small(int a,int b){return a<b?a:b;}
+          static int large(int a,int b){return a>b?a:b;}
+          static float absf(float x){return x<0?-x:x;}
+          static void reset_controls(void){memset(touches,0,sizeof touches);tap_mask=mouse_mask=0;mouse_down=0;}
+          static ControlLayout make_layout(int W,int H){
+              ControlLayout l={0}; l.w=W;l.h=H;
+              if(W<=0||H<=0)return l;
+              int reserve=H*30/100;
+              if(reserve>W/3)reserve=W/3;
+              int k=small((W-2*reserve)/256,H/224);
+              if(k>=1){l.game.w=256*k;l.game.h=224*k;}
+              else {l.game.w=large(1,small(W/2,H*256/224));l.game.h=large(1,l.game.w*224/256);}
+              l.game.x=(W-l.game.w)/2;l.game.y=(H-l.game.h)/2;
+              int side=l.game.x, edge=small(H*6/100,side/7), gap=small(H*2/100,side/10);
+              int pw=large(1,side-edge-gap), ph=large(1,H-H*8/100);
+              if((int64_t)pw*PANEL_H>(int64_t)ph*PANEL_W)pw=large(1,ph*PANEL_W/PANEL_H);
+              else ph=large(1,pw*PANEL_H/PANEL_W);
+              int x=edge+(side-edge-gap-pw)/2, y=(H-ph)/2;
+              l.side[0]=(SDL_Rect){x,y,pw,ph};l.side[1]=(SDL_Rect){W-x-pw,y,pw,ph};
+              return l;
+          }
+          static int update_layout(SDL_Renderer *r){
+              int W=0,H=0;if(SDL_GetRendererOutputSize(r,&W,&H)!=0||W<=0||H<=0)return 0;
+              if(layout.w!=W||layout.h!=H){layout=make_layout(W,H);reset_controls();char msg[128];snprintf(msg,sizeof msg,"Controls: drawable %dx%d; NES image %dx%d",W,H,layout.game.w,layout.game.h);note(msg);}
+              return 1;
+          }
+          static int in_rect(float x,float y,float a,float b,float w,float h){return x>=a&&x<a+w&&y>=b&&y<b+h;}
+          static int in_circle(float x,float y,float cx,float cy,float r){float dx=x-cx,dy=y-cy;return dx*dx+dy*dy<=r*r;}
+          static unsigned local_hit(int side,float x,float y){
+              if(in_rect(x,y,22,20,108,35))return side?PAD_START:PAD_SELECT;
+              if(!side){
+                  float dx=x-76,dy=y-145;
+                  if(!in_rect(x,y,10,79,132,132))return 0;
+                  unsigned m=0;
+                  if(absf(dx)>15&&absf(dx)>=absf(dy)*0.62f)m|=dx<0?PAD_LEFT:PAD_RIGHT;
+                  if(absf(dy)>15&&absf(dy)>=absf(dx)*0.62f)m|=dy<0?PAD_UP:PAD_DOWN;
+                  return m;
+              }
+              if(in_circle(x,y,41,171,31))return PAD_B;
+              if(in_circle(x,y,111,126,31))return PAD_A;
+              if(in_circle(x,y,76,148,19))return PAD_A|PAD_B;
+              return 0;
+          }
+          static unsigned hit(float nx,float ny){
+              if(!(nx>=0&&nx<=1&&ny>=0&&ny<=1)||layout.w<=0||layout.h<=0)return 0;
+              float x=nx*layout.w,y=ny*layout.h;
+              for(int i=0;i<2;i++){SDL_Rect q=layout.side[i];if(q.w>0&&q.h>0&&in_rect(x,y,q.x,q.y,q.w,q.h))return local_hit(i,(x-q.x)*PANEL_W/q.w,(y-q.y)*PANEL_H/q.h);}
+              return 0;
+          }
+          static void touch_event(const SDL_Event *e){
+              int slot=-1,empty=-1;
+              for(int i=0;i<16;i++){
+                  if(touches[i].active&&touches[i].device==e->tfinger.touchId&&touches[i].finger==e->tfinger.fingerId){slot=i;break;}
+                  if(!touches[i].active&&empty<0)empty=i;
+              }
+              if(e->type==SDL_FINGERUP){if(slot>=0)touches[slot].active=0;return;}
+              if(slot<0){if(e->type!=SDL_FINGERDOWN||empty<0)return;slot=empty;touches[slot]=(TouchSlot){1,e->tfinger.touchId,e->tfinger.fingerId,0};}
+              unsigned m=hit(e->tfinger.x,e->tfinger.y);
+              tap_mask|=m&~touches[slot].mask;touches[slot].mask=m;
+          }
+          static unsigned take_controls(void){
+              unsigned m=tap_mask|mouse_mask;tap_mask=0;
+              for(int i=0;i<16;i++)if(touches[i].active)m|=touches[i].mask;
+              /* Never feed impossible opposing directions to the NES. */
+              if((m&(PAD_LEFT|PAD_RIGHT))==(PAD_LEFT|PAD_RIGHT))m&=~(PAD_LEFT|PAD_RIGHT);
+              if((m&(PAD_UP|PAD_DOWN))==(PAD_UP|PAD_DOWN))m&=~(PAD_UP|PAD_DOWN);
+              return m;
+          }
+          static void mouse_event(SDL_Window *w,const SDL_Event *e){
+              if(e->type==SDL_MOUSEBUTTONUP){if(e->button.which!=SDL_TOUCH_MOUSEID&&e->button.button==SDL_BUTTON_LEFT){mouse_down=0;mouse_mask=0;}return;}
+              if(e->type==SDL_MOUSEBUTTONDOWN){if(e->button.which==SDL_TOUCH_MOUSEID||e->button.button!=SDL_BUTTON_LEFT)return;mouse_down=1;}
+              else if(e->motion.which==SDL_TOUCH_MOUSEID||!mouse_down)return;
+              int W=0,H=0;SDL_GetWindowSize(w,&W,&H);if(W<=0||H<=0)return;
+              int x=e->type==SDL_MOUSEMOTION?e->motion.x:e->button.x,y=e->type==SDL_MOUSEMOTION?e->motion.y:e->button.y;
+              unsigned m=hit((float)x/W,(float)y/H);tap_mask|=m&~mouse_mask;mouse_mask=m;
+          }
+          /* Draw cached 2x UI textures with rounded bevels and independently scaled labels. */
+          static uint32_t mix_color(uint32_t a,uint32_t b,unsigned n){
+              unsigned r=(((a>>16)&255)*(255-n)+((b>>16)&255)*n)/255;
+              unsigned g=(((a>>8)&255)*(255-n)+((b>>8)&255)*n)/255;
+              unsigned bl=((a&255)*(255-n)+(b&255)*n)/255;
+              return 0xff000000u|(r<<16)|(g<<8)|bl;
+          }
+          static void rounded(float x,float y,float w,float h,float radius,uint32_t top,uint32_t bottom){
+              int x0=large(0,(int)(x*PANEL_SCALE)),y0=large(0,(int)(y*PANEL_SCALE));
+              int x1=small(PANEL_PW,(int)((x+w)*PANEL_SCALE)),y1=small(PANEL_PH,(int)((y+h)*PANEL_SCALE));
+              for(int j=y0;j<y1;j++)for(int i=x0;i<x1;i++){
+                  float px=(i+0.5f)/PANEL_SCALE-x,py=(j+0.5f)/PANEL_SCALE-y;
+                  float dx=absf(px-w/2)-(w/2-radius),dy=absf(py-h/2)-(h/2-radius);
+                  if(dx<0)dx=0;if(dy<0)dy=0;
+                  if(dx*dx+dy*dy<=radius*radius){unsigned n=(unsigned)(255*py/h);panel_pixels[j*PANEL_PW+i]=mix_color(top,bottom,n>255?255:n);}
+              }
+          }
+          static void label_at(int cx,int cy,const char *s,int scale,uint32_t color){
+              int x=cx*PANEL_SCALE-(int)strlen(s)*FONT_W*scale/2,y=cy*PANEL_SCALE-FONT_H*scale/2;
+              for(;*s;s++,x+=FONT_W*scale){unsigned c=(unsigned char)*s;if(c<32||c>126)continue;
+                  for(int j=0;j<FONT_H;j++)for(int i=0;i<FONT_W;i++){
+                      unsigned a=FONT[c-32][j*FONT_W+i];if(!a)continue;
+                      for(int v=0;v<scale;v++)for(int u=0;u<scale;u++){
+                          int px=x+i*scale+u,py=y+j*scale+v;if(px>=0&&px<PANEL_PW&&py>=0&&py<PANEL_PH){uint32_t *p=&panel_pixels[py*PANEL_PW+px];*p=mix_color(*p,color,a);}
+                      }
+                  }
+              }
+          }
+          static void cap(float x,float y,float w,float h,float rad,int pressed,int red){
+              rounded(x,y+3,w,h,rad,0x080b11,0x080b11);
+              rounded(x,y,w,h,rad,pressed?0x9ee9ff:red?0xc96d73:0x6c778b,pressed?0x4a9dc1:red?0x64232d:0x343e50);
+              rounded(x+2,y+2,w-4,h-4,rad-2,pressed?(red?0xf47783:0x587f9b):red?0xa63e50:0x39465b,pressed?(red?0x9b3549:0x304b69):red?0x651d2b:0x202937);
+          }
+          static void draw_panel(int side,unsigned m){
+              for(int i=0;i<PANEL_PW*PANEL_PH;i++)panel_pixels[i]=0xff000000;
+              rounded(0,0,PANEL_W,PANEL_H,17,0x263142,0x141a25);
+              rounded(1,1,PANEL_W-2,PANEL_H-2,16,0x141c29,0x0b1019);
+              rounded(14,12,124,3,1.5f,0x38485c,0x202c3d);
+              cap(22,20,108,35,10,(m&(side?PAD_START:PAD_SELECT))!=0,0);
+              label_at(76,37,side?"START":"SELECT",1,0xe7f1ff);
+              label_at(76,68,side?"ACTION":"DIRECTION",1,0x91a6bd);
+              if(!side){
+                  rounded(10,79,132,132,24,0x101722,0x070a10);
+                  rounded(53,82,46,126,10,0x536174,0x273345);
+                  rounded(13,122,126,46,10,0x536174,0x273345);
+                  cap(56,84,40,39,8,(m&PAD_UP)!=0,0);
+                  cap(56,167,40,39,8,(m&PAD_DOWN)!=0,0);
+                  cap(15,125,39,40,8,(m&PAD_LEFT)!=0,0);
+                  cap(98,125,39,40,8,(m&PAD_RIGHT)!=0,0);
+                  rounded(56,125,40,40,7,0x303b4c,0x1e2735);
+                  rounded(68,137,16,16,8,0x4b5a6c,0x293648);
+                  label_at(76,103,"^",2,0xeaf2fa);label_at(76,186,"v",2,0xeaf2fa);
+                  label_at(34,145,"<",2,0xeaf2fa);label_at(117,145,">",2,0xeaf2fa);
+                  label_at(76,226,"MOVE",1,0x91a6bd);
+              }else{
+                  rounded(58,132,36,32,12,(m&3)==3?0x416a83:0x252f40,0x151e2b);
+                  cap(10,140,62,62,31,(m&PAD_B)!=0,1);
+                  cap(80,95,62,62,31,(m&PAD_A)!=0,1);
+                  label_at(41,171,"B",3,0xfff0f1);label_at(111,126,"A",3,0xfff0f1);
+                  label_at(41,213,"RUN",1,0xa8b6ca);label_at(111,169,"JUMP",1,0xa8b6ca);
+                  label_at(76,232,"SLIDE / HOLD",1,0x91a6bd);
+              }
+              SDL_UpdateTexture(panel_tex[side],NULL,panel_pixels,PANEL_PW*4);
+          }
+          static void present_game(SDL_Renderer *r,SDL_Texture *game,unsigned mask){
+              if(!update_layout(r))return;
+              SDL_SetRenderDrawColor(r,0,0,0,255);SDL_RenderClear(r);
+              SDL_RenderCopy(r,game,NULL,&layout.game);
+              for(int i=0;i<2;i++){
+                  unsigned relevant=mask&(i? (PAD_A|PAD_B|PAD_START):(PAD_SELECT|PAD_UP|PAD_DOWN|PAD_LEFT|PAD_RIGHT));
+                  if(panel_last[i]!=(int)relevant){draw_panel(i,relevant);panel_last[i]=(int)relevant;}
+                  SDL_RenderCopy(r,panel_tex[i],NULL,&layout.side[i]);
+              }
+              SDL_RenderPresent(r);
+          }
           int main(int argc,char **argv){
               (void)argc;(void)argv;int ok=storage();
               SDL_SetHint(SDL_HINT_ORIENTATIONS,"LandscapeLeft LandscapeRight");
               SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"0");
+              SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS,"0");
+              SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS,"0");
               if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_EVENTS|SDL_INIT_TIMER)!=0){note(SDL_GetError());return 1;}
               SDL_Window *w=SDL_CreateWindow("SMB3-iOS",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,800,450,SDL_WINDOW_SHOWN|SDL_WINDOW_ALLOW_HIGHDPI|SDL_WINDOW_FULLSCREEN_DESKTOP);
               if(!w){note(SDL_GetError());SDL_Quit();return 1;}
@@ -182,18 +352,24 @@ jobs:
               if(!r){note(SDL_GetError());SDL_DestroyWindow(w);SDL_Quit();return 1;}
               SDL_Texture *status=SDL_CreateTexture(r,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,UIW,UIH);
               SDL_Texture *game=SDL_CreateTexture(r,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,256,224);
-              if(!status||!game){note(SDL_GetError());SDL_DestroyRenderer(r);SDL_DestroyWindow(w);SDL_Quit();return 1;}
+              for(int i=0;i<2;i++)panel_tex[i]=SDL_CreateTexture(r,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,PANEL_PW,PANEL_PH);
+              if(!status||!game||!panel_tex[0]||!panel_tex[1]){note(SDL_GetError());SDL_DestroyRenderer(r);SDL_DestroyWindow(w);SDL_Quit();return 1;}
               SDL_SetTextureScaleMode(status,SDL_ScaleModeNearest);SDL_SetTextureScaleMode(game,SDL_ScaleModeNearest);
-              note("Renderer ready");wait_image(status,ok?0:4);
-              uint8_t *rom=NULL;long size=0;char filename[1024];int running=1,background=0,state=-1,loaded=0,start_frames=0;
+              for(int i=0;i<2;i++)SDL_SetTextureScaleMode(panel_tex[i],SDL_ScaleModeLinear);
+              note("Renderer ready; multitouch UI initialized");wait_image(status,ok?0:4);
+              uint8_t *rom=NULL;long size=0;char filename[1024];int running=1,background=0,state=-1,loaded=0;
               Uint64 scan_at=0;double next=0;unsigned frames=0;SDL_AudioDeviceID audio=0;
               static uint32_t pixels[256*224];static int16_t samples[16384];
               while(running){
                   SDL_Event e;while(SDL_PollEvent(&e)){
                       if(e.type==SDL_QUIT)running=0;
-                      if(e.type==SDL_APP_WILLENTERBACKGROUND||e.type==SDL_APP_DIDENTERBACKGROUND){background=1;start_frames=0;pad_state[0]=0;if(audio){SDL_PauseAudioDevice(audio,1);SDL_ClearQueuedAudio(audio);}}
-                      if(e.type==SDL_APP_DIDENTERFOREGROUND){background=0;scan_at=0;next=SDL_GetTicks64();if(audio)SDL_PauseAudioDevice(audio,0);}
-                      if(loaded&&!background&&(e.type==SDL_FINGERDOWN||(e.type==SDL_MOUSEBUTTONDOWN&&e.button.which!=SDL_TOUCH_MOUSEID)))start_frames=8;
+                      if(e.type==SDL_APP_WILLENTERBACKGROUND||e.type==SDL_APP_DIDENTERBACKGROUND){background=1;reset_controls();pad_state[0]=0;if(audio){SDL_PauseAudioDevice(audio,1);SDL_ClearQueuedAudio(audio);}}
+                      if(e.type==SDL_APP_DIDENTERFOREGROUND){background=0;reset_controls();scan_at=0;next=SDL_GetTicks64();if(audio)SDL_PauseAudioDevice(audio,0);}
+                      if(e.type==SDL_WINDOWEVENT&&(e.window.event==SDL_WINDOWEVENT_FOCUS_LOST||e.window.event==SDL_WINDOWEVENT_SIZE_CHANGED)){reset_controls();pad_state[0]=0;}
+                      if(loaded&&!background&&update_layout(r)){
+                          if(e.type==SDL_FINGERDOWN||e.type==SDL_FINGERMOTION||e.type==SDL_FINGERUP)touch_event(&e);
+                          if(e.type==SDL_MOUSEBUTTONDOWN||e.type==SDL_MOUSEBUTTONUP||e.type==SDL_MOUSEMOTION)mouse_event(w,&e);
+                      }
                   }
                   if(!running)break;
                   if(background){SDL_Delay(50);continue;}
@@ -202,7 +378,7 @@ jobs:
                       if(now>=scan_at){scan_at=now+1000;int result=ok?scan(&rom,&size,filename,sizeof filename):4;
                           if(result==1){if(nes_load(rom,size)){
                               note("ROM accepted");note(filename);char msg[128];snprintf(msg,sizeof msg,"CRC32=%08x; interpreter-only build",(unsigned)rom_crc);note(msg);
-                              nes_reset();loaded=1;next=(double)now;
+                              nes_reset();loaded=1;reset_controls();update_layout(r);next=(double)now;
                               if(SDL_InitSubSystem(SDL_INIT_AUDIO)==0){SDL_AudioSpec want={0};want.freq=44100;want.format=AUDIO_S16SYS;want.channels=2;want.samples=1024;audio=SDL_OpenAudioDevice(NULL,0,&want,NULL,0);if(audio){SDL_PauseAudioDevice(audio,0);note("Audio device opened");}else note(SDL_GetError());}
                               else note(SDL_GetError());
                           }else{note("Runtime nes_load rejected validated ROM");free(rom);rom=NULL;result=2;}}
@@ -213,15 +389,15 @@ jobs:
                   now=SDL_GetTicks64();if((double)now<next){SDL_Delay(1);continue;}
                   if((double)now-next>100)next=(double)now;
                   next+=1000.0/60.0988;
-                  pad_state[0]=start_frames?8:0;if(start_frames)start_frames--;
+                  update_layout(r);unsigned buttons=take_controls();pad_state[0]=(uint8_t)buttons;pad_state[1]=0;
                   nes_run_frame();frames++;
                   int n=apu_take_samples(samples,16384);
                   if(audio&&n>0){if(SDL_GetQueuedAudioSize(audio)>44100*4/8)SDL_ClearQueuedAudio(audio);SDL_QueueAudio(audio,samples,(Uint32)n*sizeof samples[0]);}
                   for(int y=0;y<224;y++)for(int x=0;x<256;x++)pixels[y*256+x]=0xff000000u|NES_PAL[nes_frame[y+8][x]&63];
-                  SDL_UpdateTexture(game,NULL,pixels,256*4);present(r,game,256,224,1);
+                  SDL_UpdateTexture(game,NULL,pixels,256*4);present_game(r,game,buttons);
                   if(frames==1||frames==120){char msg[160];snprintf(msg,sizeof msg,"Frame %u; interpreted=%llu; native=%llu",frames,(unsigned long long)interp_insns,(unsigned long long)native_insns);note(msg);}
               }
-              if(audio)SDL_CloseAudioDevice(audio);SDL_DestroyTexture(game);SDL_DestroyTexture(status);SDL_DestroyRenderer(r);SDL_DestroyWindow(w);SDL_Quit();free(rom);return 0;
+              if(audio)SDL_CloseAudioDevice(audio);SDL_DestroyTexture(panel_tex[0]);SDL_DestroyTexture(panel_tex[1]);SDL_DestroyTexture(game);SDL_DestroyTexture(status);SDL_DestroyRenderer(r);SDL_DestroyWindow(w);SDL_Quit();free(rom);return 0;
           }
           EOF
 
@@ -397,7 +573,7 @@ jobs:
       - name: Upload executable and report
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.3.1-ARM64-probe
+          name: SMB3-iOS-v0.4.0-ARM64-probe
           path: output/
           if-no-files-found: error
 
@@ -418,8 +594,8 @@ jobs:
               'CFBundleIdentifier': 'com.smb3.nativeios',
               'CFBundleName': 'SMB3-iOS',
               'CFBundleDisplayName': 'SMB3-iOS',
-              'CFBundleVersion': '6',
-              'CFBundleShortVersionString': '0.3.1',
+              'CFBundleVersion': '7',
+              'CFBundleShortVersionString': '0.4.0',
               'CFBundlePackageType': 'APPL',
               'CFBundleInfoDictionaryVersion': '6.0',
               'CFBundleSupportedPlatforms': ['iPhoneOS'],
@@ -439,15 +615,15 @@ jobs:
           Path('Payload/SMB3.app/Info.plist').write_bytes(plistlib.dumps(plist))
           PY
           plutil -lint Payload/SMB3.app/Info.plist
-          zip -q -r SMB3-iOS-v0.3.1.ipa Payload
-          unzip -t SMB3-iOS-v0.3.1.ipa
-          ls -lh SMB3-iOS-v0.3.1.ipa
+          zip -q -r SMB3-iOS-v0.4.0.ipa Payload
+          unzip -t SMB3-iOS-v0.4.0.ipa
+          ls -lh SMB3-iOS-v0.4.0.ipa
 
       - name: Upload compatibility IPA
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.3.1-IPA
-          path: SMB3-iOS-v0.3.1.ipa
+          name: SMB3-iOS-v0.4.0-IPA
+          path: SMB3-iOS-v0.4.0.ipa
           if-no-files-found: error
 
       - name: Record build outputs for troubleshooting
@@ -466,6 +642,6 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.3.1-diagnostics
+          name: SMB3-iOS-v0.4.0-diagnostics
           path: diagnostics/
           if-no-files-found: ignore
