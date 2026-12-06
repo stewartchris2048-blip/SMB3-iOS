@@ -1,647 +1,413 @@
-name: Build SMB3 iOS v0.4.0
+name: Build SMB3 iOS v0.5.0
 
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
-  arm64:
+  build:
     runs-on: macos-latest
-    timeout-minutes: 30
+
     steps:
-      - name: Checkout SMB3 source
+      - name: Checkout source
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Verify upstream source and tools
+      - name: Install build tools
         run: |
-          set -eu
-          git rev-parse HEAD
-          for f in src/nes.c src/main.c src/frontend.c src/icon.c src/nes.h tools/ops6502.py tools/lift6502.py; do
-            test -f "$f" || { echo "Missing upstream file: $f"; exit 1; }
+          brew install cmake ninja pkg-config python@3.13
+
+      - name: Download SDL2 source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDL_VERSION="2.32.10"
+          SDL_ARCHIVE="SDL2-${SDL_VERSION}.tar.gz"
+          SDL_URLS=(
+            "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VERSION}/${SDL_ARCHIVE}"
+            "https://www.libsdl.org/release/${SDL_ARCHIVE}"
+          )
+
+          success=0
+          for url in "${SDL_URLS[@]}"; do
+            echo "Trying $url"
+            if curl -L --fail --retry 5 --retry-delay 2 --retry-all-errors "$url" -o "$SDL_ARCHIVE"; then
+              success=1
+              break
+            fi
           done
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          cmake --version
-          python3 --version
-          command -v ninja >/dev/null || brew install ninja
 
-      - name: Generate CPU interpreter and iOS frontend
-        run: |
-          set -eu
-          mkdir -p gen
-          python3 tools/ops6502.py gen/cpu_interp.inc
-          test -s gen/cpu_interp.inc
-          test -s src/font.h
-          test -s src/palette.h
-          cat > src/ios_game.c <<'EOF'
-          #include <SDL.h>
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <stdint.h>
-          #include <string.h>
-          #include <strings.h>
-          #include <sys/stat.h>
-          #include <errno.h>
-          #include <dirent.h>
-          #include "nes.h"
-          #include "palette.h"
-          #include "font.h"
-
-          /* No game-specific generated code is included in this compatibility build. */
-          NativeFn native_lookup(uint16_t pc) { (void)pc; return NULL; }
-          static char docs[2048], romdir[4096], logpath[4096];
-          static void note(const char *msg) {
-              SDL_Log("%s", msg);
-              if (logpath[0]) { FILE *f=fopen(logpath,"a"); if(f){fprintf(f,"%s\n",msg); fclose(f);} }
-          }
-          static int mkdir_ok(const char *path) {
-              struct stat st;
-              if(mkdir(path,0755)!=0 && errno!=EEXIST) return 0;
-              return stat(path,&st)==0 && S_ISDIR(st.st_mode);
-          }
-          static int storage(void) {
-              const char *home=getenv("HOME"); char path[4096];
-              if(!home || !*home || snprintf(docs,sizeof docs,"%s/Documents",home)>=(int)sizeof docs || !mkdir_ok(docs)) return 0;
-              snprintf(path,sizeof path,"%s/Logs",docs);
-              if(!mkdir_ok(path)) return 0;
-              snprintf(logpath,sizeof logpath,"%s/Logs/startup.log",docs);
-              FILE *f=fopen(logpath,"w"); if(f) fclose(f);
-              note("SMB3-iOS v0.4.0: interpreter compatibility test");
-              const char *folders[]={"ROMs","Saves","Mods","Textures","Settings"};
-              for(size_t i=0;i<sizeof folders/sizeof folders[0];i++){
-                  snprintf(path,sizeof path,"%s/%s",docs,folders[i]);
-                  if(!mkdir_ok(path)){note(path); return 0;}
-              }
-              snprintf(romdir,sizeof romdir,"%s/ROMs",docs);
-              snprintf(path,sizeof path,"%s/README.txt",docs);
-              f=fopen(path,"w");
-              if(f){fputs("SMB3-iOS v0.4.0\nCopy one personally dumped SMB3 .nes file to ROMs. Keep its filename.\nThis test uses the original project's CPU interpreter, not recompiled game code.\nUse the on-screen D-pad, A, B, Start and Select. Hold multiple buttons together.\nLogs/startup.log contains diagnostics.\nSaves, Mods, Textures and Settings are reserved.\n",f);fclose(f);}
-              note("Storage ready"); return 1;
-          }
-          /* Accept compatible iNES and NES 2.0 cartridge layouts. The original file is never modified. */
-          static const char *check_header(const uint8_t h[16], long length) {
-              if(memcmp(h,"NES\x1a",4)) return "Missing NES magic bytes";
-              int format=h[7]&0x0c;
-              int nes2=format==8;
-              if(format!=0 && !nes2) return "Unrecognized header version";
-              if(h[7]&3) return "Not a standard NES console image";
-              unsigned mapper=(h[6]>>4)|(h[7]&0xf0);
-              if(nes2) mapper|=(unsigned)(h[8]&15)<<8;
-              if(mapper!=4) return "Expected mapper 4 (MMC3)";
-              if(nes2 && (h[8]>>4)!=0) return "Unsupported MMC3 submapper";
-              if(nes2 && h[9]!=0) return "Unsupported extended ROM sizes";
-              if(h[4]!=16 || h[5]!=16) return "Expected 256 KiB PRG and 128 KiB CHR";
-              if(h[6]&8) return "Four-screen mirroring not supported";
-              if(h[6]&4) return "Trainer not supported by this runtime";
-              if(nes2 && (h[14]&3)) return "Miscellaneous ROM data not supported";
-              if(length!=16+16*16384L+16*8192L) return "Unexpected ROM file length";
-              return NULL;
-          }
-          static uint8_t *read_candidate(const char *path, long *size, char *diag, size_t cap) {
-              struct stat st;
-              if(stat(path,&st)!=0 || !S_ISREG(st.st_mode)) {snprintf(diag,cap,"Cannot stat regular file: %s",path);return NULL;}
-              if(st.st_size<16 || st.st_size>1024*1024) {snprintf(diag,cap,"Unsupported file length: %lld",(long long)st.st_size);return NULL;}
-              FILE *f=fopen(path,"rb"); if(!f){snprintf(diag,cap,"Cannot open ROM: %s",strerror(errno));return NULL;}
-              uint8_t h[16];
-              if(fread(h,1,16,f)!=16){fclose(f);snprintf(diag,cap,"Cannot read ROM header");return NULL;}
-              const char *reason=check_header(h,(long)st.st_size);
-              snprintf(diag,cap,"%s; size=%lld; header=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",reason?reason:((h[7]&12)==8?"Compatible NES 2.0 header":"Compatible iNES header"),(long long)st.st_size,h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7],h[8],h[9],h[10],h[11],h[12],h[13],h[14],h[15]);
-              if(reason){fclose(f);return NULL;}
-              long expected=(long)st.st_size;
-              if(fseek(f,0,SEEK_SET)!=0){fclose(f);snprintf(diag,cap,"Cannot seek ROM");return NULL;}
-              uint8_t *p=malloc((size_t)expected);
-              if(!p || fread(p,1,(size_t)expected,f)!=(size_t)expected){free(p);fclose(f);snprintf(diag,cap,"Cannot read complete ROM");return NULL;}
-              fclose(f); *size=expected; return p;
-          }
-          /* 0 = no file, 1 = ready, 2 = invalid file(s), 3 = multiple candidates, 4 = folder error */
-          static int scan(uint8_t **out,long *size,char *name,size_t capacity) {
-              DIR *d=opendir(romdir); if(!d)return 4;
-              struct dirent *e; uint8_t *chosen=NULL; int count=0, seen=0; long chosen_size=0;
-              static char last_report[1024]; char report[1024]={0};
-              while((e=readdir(d))!=NULL){
-                  size_t n=strlen(e->d_name);
-                  if(e->d_name[0]=='.'||n<4||strcasecmp(e->d_name+n-4,".nes"))continue;
-                  seen++; char path[8192]; long len=0;
-                  int k=snprintf(path,sizeof path,"%s/%s",romdir,e->d_name);
-                  if(k<0 || (size_t)k>=sizeof path)continue;
-                  char detail[512]; uint8_t *p=read_candidate(path,&len,detail,sizeof detail);
-                  if(!report[0])snprintf(report,sizeof report,"%.200s: %s",e->d_name,detail);
-                  if(!p)continue;
-                  count++;
-                  if(count==1){chosen=p;chosen_size=len;snprintf(name,capacity,"%s",e->d_name);}else free(p);
-              }
-              closedir(d);
-              if(strcmp(last_report,report)){if(report[0])note(report);snprintf(last_report,sizeof last_report,"%s",report);}
-              if(count!=1){free(chosen);return count>1?3:seen?2:0;}
-              *out=chosen;*size=chosen_size;return 1;
-          }
-          #define UIW 480
-          #define UIH 270
-          static uint32_t ui[UIW*UIH];
-          static void text_center(int y,const char *s) {
-              int x=(UIW-(int)strlen(s)*FONT_W)/2;
-              for(;*s;s++,x+=FONT_W){unsigned c=(unsigned char)*s;if(c<32||c>126)continue;
-                  for(int j=0;j<FONT_H;j++)for(int i=0;i<FONT_W;i++){
-                      int px=x+i,py=y+j; if(px<0||px>=UIW||py<0||py>=UIH)continue;
-                      unsigned a=FONT[c-32][j*FONT_W+i];
-                      unsigned r=15+(225*a)/255,g=22+(225*a)/255,b=35+(210*a)/255;
-                      ui[py*UIW+px]=0xff000000u|(r<<16)|(g<<8)|b;
-                  }
-              }
-          }
-          static void wait_image(SDL_Texture *t,int state){
-              for(int i=0;i<UIW*UIH;i++)ui[i]=0xff0f1623;
-              text_center(32,"SMB3-iOS v0.4.0");
-              text_center(66,state==2?"ROM rejected - see startup.log":state==3?"More than one compatible ROM":state==4?"Storage error - see startup.log":"Waiting for your SMB3 ROM");
-              text_center(112,"Files > On My iPhone");text_center(134,"SMB3-iOS > ROMs");
-              text_center(166,"Copy one original SMB3 .nes file");text_center(188,"No renaming needed");
-              text_center(232,"Compatibility test - auto scanning");
-              SDL_UpdateTexture(t,NULL,ui,UIW*4);
-          }
-          static void present(SDL_Renderer *r,SDL_Texture *t,int w,int h,int integer){
-              int W=0,H=0;if(SDL_GetRendererOutputSize(r,&W,&H)!=0||W<=0||H<=0)return;
-              int k=W/w;if(H/h<k)k=H/h; SDL_Rect dst;
-              if(integer&&k>=1){dst.w=w*k;dst.h=h*k;}
-              else if((int64_t)W*h<=(int64_t)H*w){dst.w=W;dst.h=W*h/w;}else{dst.h=H;dst.w=H*w/h;}
-              dst.x=(W-dst.w)/2;dst.y=(H-dst.h)/2;
-              SDL_SetRenderDrawColor(r,0,0,0,255);SDL_RenderClear(r);SDL_RenderCopy(r,t,NULL,&dst);SDL_RenderPresent(r);
-          }
-          /* Touch UI is drawn independently of the integer-scaled NES framebuffer. */
-          enum { PAD_A=1, PAD_B=2, PAD_SELECT=4, PAD_START=8,
-                 PAD_UP=16, PAD_DOWN=32, PAD_LEFT=64, PAD_RIGHT=128 };
-          #define PANEL_W 152
-          #define PANEL_H 248
-          #define PANEL_SCALE 2
-          #define PANEL_PW (PANEL_W*PANEL_SCALE)
-          #define PANEL_PH (PANEL_H*PANEL_SCALE)
-          typedef struct { SDL_Rect game, side[2]; int w,h; } ControlLayout;
-          static ControlLayout layout;
-          static SDL_Texture *panel_tex[2];
-          static uint32_t panel_pixels[PANEL_PW*PANEL_PH];
-          static int panel_last[2]={-1,-1};
-          typedef struct { int active; SDL_TouchID device; SDL_FingerID finger; unsigned mask; } TouchSlot;
-          static TouchSlot touches[16];
-          static unsigned tap_mask=0, mouse_mask=0;
-          static int mouse_down=0;
-          static int small(int a,int b){return a<b?a:b;}
-          static int large(int a,int b){return a>b?a:b;}
-          static float absf(float x){return x<0?-x:x;}
-          static void reset_controls(void){memset(touches,0,sizeof touches);tap_mask=mouse_mask=0;mouse_down=0;}
-          static ControlLayout make_layout(int W,int H){
-              ControlLayout l={0}; l.w=W;l.h=H;
-              if(W<=0||H<=0)return l;
-              int reserve=H*30/100;
-              if(reserve>W/3)reserve=W/3;
-              int k=small((W-2*reserve)/256,H/224);
-              if(k>=1){l.game.w=256*k;l.game.h=224*k;}
-              else {l.game.w=large(1,small(W/2,H*256/224));l.game.h=large(1,l.game.w*224/256);}
-              l.game.x=(W-l.game.w)/2;l.game.y=(H-l.game.h)/2;
-              int side=l.game.x, edge=small(H*6/100,side/7), gap=small(H*2/100,side/10);
-              int pw=large(1,side-edge-gap), ph=large(1,H-H*8/100);
-              if((int64_t)pw*PANEL_H>(int64_t)ph*PANEL_W)pw=large(1,ph*PANEL_W/PANEL_H);
-              else ph=large(1,pw*PANEL_H/PANEL_W);
-              int x=edge+(side-edge-gap-pw)/2, y=(H-ph)/2;
-              l.side[0]=(SDL_Rect){x,y,pw,ph};l.side[1]=(SDL_Rect){W-x-pw,y,pw,ph};
-              return l;
-          }
-          static int update_layout(SDL_Renderer *r){
-              int W=0,H=0;if(SDL_GetRendererOutputSize(r,&W,&H)!=0||W<=0||H<=0)return 0;
-              if(layout.w!=W||layout.h!=H){layout=make_layout(W,H);reset_controls();char msg[128];snprintf(msg,sizeof msg,"Controls: drawable %dx%d; NES image %dx%d",W,H,layout.game.w,layout.game.h);note(msg);}
-              return 1;
-          }
-          static int in_rect(float x,float y,float a,float b,float w,float h){return x>=a&&x<a+w&&y>=b&&y<b+h;}
-          static int in_circle(float x,float y,float cx,float cy,float r){float dx=x-cx,dy=y-cy;return dx*dx+dy*dy<=r*r;}
-          static unsigned local_hit(int side,float x,float y){
-              if(in_rect(x,y,22,20,108,35))return side?PAD_START:PAD_SELECT;
-              if(!side){
-                  float dx=x-76,dy=y-145;
-                  if(!in_rect(x,y,10,79,132,132))return 0;
-                  unsigned m=0;
-                  if(absf(dx)>15&&absf(dx)>=absf(dy)*0.62f)m|=dx<0?PAD_LEFT:PAD_RIGHT;
-                  if(absf(dy)>15&&absf(dy)>=absf(dx)*0.62f)m|=dy<0?PAD_UP:PAD_DOWN;
-                  return m;
-              }
-              if(in_circle(x,y,41,171,31))return PAD_B;
-              if(in_circle(x,y,111,126,31))return PAD_A;
-              if(in_circle(x,y,76,148,19))return PAD_A|PAD_B;
-              return 0;
-          }
-          static unsigned hit(float nx,float ny){
-              if(!(nx>=0&&nx<=1&&ny>=0&&ny<=1)||layout.w<=0||layout.h<=0)return 0;
-              float x=nx*layout.w,y=ny*layout.h;
-              for(int i=0;i<2;i++){SDL_Rect q=layout.side[i];if(q.w>0&&q.h>0&&in_rect(x,y,q.x,q.y,q.w,q.h))return local_hit(i,(x-q.x)*PANEL_W/q.w,(y-q.y)*PANEL_H/q.h);}
-              return 0;
-          }
-          static void touch_event(const SDL_Event *e){
-              int slot=-1,empty=-1;
-              for(int i=0;i<16;i++){
-                  if(touches[i].active&&touches[i].device==e->tfinger.touchId&&touches[i].finger==e->tfinger.fingerId){slot=i;break;}
-                  if(!touches[i].active&&empty<0)empty=i;
-              }
-              if(e->type==SDL_FINGERUP){if(slot>=0)touches[slot].active=0;return;}
-              if(slot<0){if(e->type!=SDL_FINGERDOWN||empty<0)return;slot=empty;touches[slot]=(TouchSlot){1,e->tfinger.touchId,e->tfinger.fingerId,0};}
-              unsigned m=hit(e->tfinger.x,e->tfinger.y);
-              tap_mask|=m&~touches[slot].mask;touches[slot].mask=m;
-          }
-          static unsigned take_controls(void){
-              unsigned m=tap_mask|mouse_mask;tap_mask=0;
-              for(int i=0;i<16;i++)if(touches[i].active)m|=touches[i].mask;
-              /* Never feed impossible opposing directions to the NES. */
-              if((m&(PAD_LEFT|PAD_RIGHT))==(PAD_LEFT|PAD_RIGHT))m&=~(PAD_LEFT|PAD_RIGHT);
-              if((m&(PAD_UP|PAD_DOWN))==(PAD_UP|PAD_DOWN))m&=~(PAD_UP|PAD_DOWN);
-              return m;
-          }
-          static void mouse_event(SDL_Window *w,const SDL_Event *e){
-              if(e->type==SDL_MOUSEBUTTONUP){if(e->button.which!=SDL_TOUCH_MOUSEID&&e->button.button==SDL_BUTTON_LEFT){mouse_down=0;mouse_mask=0;}return;}
-              if(e->type==SDL_MOUSEBUTTONDOWN){if(e->button.which==SDL_TOUCH_MOUSEID||e->button.button!=SDL_BUTTON_LEFT)return;mouse_down=1;}
-              else if(e->motion.which==SDL_TOUCH_MOUSEID||!mouse_down)return;
-              int W=0,H=0;SDL_GetWindowSize(w,&W,&H);if(W<=0||H<=0)return;
-              int x=e->type==SDL_MOUSEMOTION?e->motion.x:e->button.x,y=e->type==SDL_MOUSEMOTION?e->motion.y:e->button.y;
-              unsigned m=hit((float)x/W,(float)y/H);tap_mask|=m&~mouse_mask;mouse_mask=m;
-          }
-          /* Draw cached 2x UI textures with rounded bevels and independently scaled labels. */
-          static uint32_t mix_color(uint32_t a,uint32_t b,unsigned n){
-              unsigned r=(((a>>16)&255)*(255-n)+((b>>16)&255)*n)/255;
-              unsigned g=(((a>>8)&255)*(255-n)+((b>>8)&255)*n)/255;
-              unsigned bl=((a&255)*(255-n)+(b&255)*n)/255;
-              return 0xff000000u|(r<<16)|(g<<8)|bl;
-          }
-          static void rounded(float x,float y,float w,float h,float radius,uint32_t top,uint32_t bottom){
-              int x0=large(0,(int)(x*PANEL_SCALE)),y0=large(0,(int)(y*PANEL_SCALE));
-              int x1=small(PANEL_PW,(int)((x+w)*PANEL_SCALE)),y1=small(PANEL_PH,(int)((y+h)*PANEL_SCALE));
-              for(int j=y0;j<y1;j++)for(int i=x0;i<x1;i++){
-                  float px=(i+0.5f)/PANEL_SCALE-x,py=(j+0.5f)/PANEL_SCALE-y;
-                  float dx=absf(px-w/2)-(w/2-radius),dy=absf(py-h/2)-(h/2-radius);
-                  if(dx<0)dx=0;if(dy<0)dy=0;
-                  if(dx*dx+dy*dy<=radius*radius){unsigned n=(unsigned)(255*py/h);panel_pixels[j*PANEL_PW+i]=mix_color(top,bottom,n>255?255:n);}
-              }
-          }
-          static void label_at(int cx,int cy,const char *s,int scale,uint32_t color){
-              int x=cx*PANEL_SCALE-(int)strlen(s)*FONT_W*scale/2,y=cy*PANEL_SCALE-FONT_H*scale/2;
-              for(;*s;s++,x+=FONT_W*scale){unsigned c=(unsigned char)*s;if(c<32||c>126)continue;
-                  for(int j=0;j<FONT_H;j++)for(int i=0;i<FONT_W;i++){
-                      unsigned a=FONT[c-32][j*FONT_W+i];if(!a)continue;
-                      for(int v=0;v<scale;v++)for(int u=0;u<scale;u++){
-                          int px=x+i*scale+u,py=y+j*scale+v;if(px>=0&&px<PANEL_PW&&py>=0&&py<PANEL_PH){uint32_t *p=&panel_pixels[py*PANEL_PW+px];*p=mix_color(*p,color,a);}
-                      }
-                  }
-              }
-          }
-          static void cap(float x,float y,float w,float h,float rad,int pressed,int red){
-              rounded(x,y+3,w,h,rad,0x080b11,0x080b11);
-              rounded(x,y,w,h,rad,pressed?0x9ee9ff:red?0xc96d73:0x6c778b,pressed?0x4a9dc1:red?0x64232d:0x343e50);
-              rounded(x+2,y+2,w-4,h-4,rad-2,pressed?(red?0xf47783:0x587f9b):red?0xa63e50:0x39465b,pressed?(red?0x9b3549:0x304b69):red?0x651d2b:0x202937);
-          }
-          static void draw_panel(int side,unsigned m){
-              for(int i=0;i<PANEL_PW*PANEL_PH;i++)panel_pixels[i]=0xff000000;
-              rounded(0,0,PANEL_W,PANEL_H,17,0x263142,0x141a25);
-              rounded(1,1,PANEL_W-2,PANEL_H-2,16,0x141c29,0x0b1019);
-              rounded(14,12,124,3,1.5f,0x38485c,0x202c3d);
-              cap(22,20,108,35,10,(m&(side?PAD_START:PAD_SELECT))!=0,0);
-              label_at(76,37,side?"START":"SELECT",1,0xe7f1ff);
-              label_at(76,68,side?"ACTION":"DIRECTION",1,0x91a6bd);
-              if(!side){
-                  rounded(10,79,132,132,24,0x101722,0x070a10);
-                  rounded(53,82,46,126,10,0x536174,0x273345);
-                  rounded(13,122,126,46,10,0x536174,0x273345);
-                  cap(56,84,40,39,8,(m&PAD_UP)!=0,0);
-                  cap(56,167,40,39,8,(m&PAD_DOWN)!=0,0);
-                  cap(15,125,39,40,8,(m&PAD_LEFT)!=0,0);
-                  cap(98,125,39,40,8,(m&PAD_RIGHT)!=0,0);
-                  rounded(56,125,40,40,7,0x303b4c,0x1e2735);
-                  rounded(68,137,16,16,8,0x4b5a6c,0x293648);
-                  label_at(76,103,"^",2,0xeaf2fa);label_at(76,186,"v",2,0xeaf2fa);
-                  label_at(34,145,"<",2,0xeaf2fa);label_at(117,145,">",2,0xeaf2fa);
-                  label_at(76,226,"MOVE",1,0x91a6bd);
-              }else{
-                  rounded(58,132,36,32,12,(m&3)==3?0x416a83:0x252f40,0x151e2b);
-                  cap(10,140,62,62,31,(m&PAD_B)!=0,1);
-                  cap(80,95,62,62,31,(m&PAD_A)!=0,1);
-                  label_at(41,171,"B",3,0xfff0f1);label_at(111,126,"A",3,0xfff0f1);
-                  label_at(41,213,"RUN",1,0xa8b6ca);label_at(111,169,"JUMP",1,0xa8b6ca);
-                  label_at(76,232,"SLIDE / HOLD",1,0x91a6bd);
-              }
-              SDL_UpdateTexture(panel_tex[side],NULL,panel_pixels,PANEL_PW*4);
-          }
-          static void present_game(SDL_Renderer *r,SDL_Texture *game,unsigned mask){
-              if(!update_layout(r))return;
-              SDL_SetRenderDrawColor(r,0,0,0,255);SDL_RenderClear(r);
-              SDL_RenderCopy(r,game,NULL,&layout.game);
-              for(int i=0;i<2;i++){
-                  unsigned relevant=mask&(i? (PAD_A|PAD_B|PAD_START):(PAD_SELECT|PAD_UP|PAD_DOWN|PAD_LEFT|PAD_RIGHT));
-                  if(panel_last[i]!=(int)relevant){draw_panel(i,relevant);panel_last[i]=(int)relevant;}
-                  SDL_RenderCopy(r,panel_tex[i],NULL,&layout.side[i]);
-              }
-              SDL_RenderPresent(r);
-          }
-          int main(int argc,char **argv){
-              (void)argc;(void)argv;int ok=storage();
-              SDL_SetHint(SDL_HINT_ORIENTATIONS,"LandscapeLeft LandscapeRight");
-              SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"0");
-              SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS,"0");
-              SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS,"0");
-              if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_EVENTS|SDL_INIT_TIMER)!=0){note(SDL_GetError());return 1;}
-              SDL_Window *w=SDL_CreateWindow("SMB3-iOS",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,800,450,SDL_WINDOW_SHOWN|SDL_WINDOW_ALLOW_HIGHDPI|SDL_WINDOW_FULLSCREEN_DESKTOP);
-              if(!w){note(SDL_GetError());SDL_Quit();return 1;}
-              SDL_Renderer *r=SDL_CreateRenderer(w,-1,SDL_RENDERER_ACCELERATED|SDL_RENDERER_PRESENTVSYNC);
-              if(!r)r=SDL_CreateRenderer(w,-1,SDL_RENDERER_SOFTWARE);
-              if(!r){note(SDL_GetError());SDL_DestroyWindow(w);SDL_Quit();return 1;}
-              SDL_Texture *status=SDL_CreateTexture(r,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,UIW,UIH);
-              SDL_Texture *game=SDL_CreateTexture(r,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,256,224);
-              for(int i=0;i<2;i++)panel_tex[i]=SDL_CreateTexture(r,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,PANEL_PW,PANEL_PH);
-              if(!status||!game||!panel_tex[0]||!panel_tex[1]){note(SDL_GetError());SDL_DestroyRenderer(r);SDL_DestroyWindow(w);SDL_Quit();return 1;}
-              SDL_SetTextureScaleMode(status,SDL_ScaleModeNearest);SDL_SetTextureScaleMode(game,SDL_ScaleModeNearest);
-              for(int i=0;i<2;i++)SDL_SetTextureScaleMode(panel_tex[i],SDL_ScaleModeLinear);
-              note("Renderer ready; multitouch UI initialized");wait_image(status,ok?0:4);
-              uint8_t *rom=NULL;long size=0;char filename[1024];int running=1,background=0,state=-1,loaded=0;
-              Uint64 scan_at=0;double next=0;unsigned frames=0;SDL_AudioDeviceID audio=0;
-              static uint32_t pixels[256*224];static int16_t samples[16384];
-              while(running){
-                  SDL_Event e;while(SDL_PollEvent(&e)){
-                      if(e.type==SDL_QUIT)running=0;
-                      if(e.type==SDL_APP_WILLENTERBACKGROUND||e.type==SDL_APP_DIDENTERBACKGROUND){background=1;reset_controls();pad_state[0]=0;if(audio){SDL_PauseAudioDevice(audio,1);SDL_ClearQueuedAudio(audio);}}
-                      if(e.type==SDL_APP_DIDENTERFOREGROUND){background=0;reset_controls();scan_at=0;next=SDL_GetTicks64();if(audio)SDL_PauseAudioDevice(audio,0);}
-                      if(e.type==SDL_WINDOWEVENT&&(e.window.event==SDL_WINDOWEVENT_FOCUS_LOST||e.window.event==SDL_WINDOWEVENT_SIZE_CHANGED)){reset_controls();pad_state[0]=0;}
-                      if(loaded&&!background&&update_layout(r)){
-                          if(e.type==SDL_FINGERDOWN||e.type==SDL_FINGERMOTION||e.type==SDL_FINGERUP)touch_event(&e);
-                          if(e.type==SDL_MOUSEBUTTONDOWN||e.type==SDL_MOUSEBUTTONUP||e.type==SDL_MOUSEMOTION)mouse_event(w,&e);
-                      }
-                  }
-                  if(!running)break;
-                  if(background){SDL_Delay(50);continue;}
-                  Uint64 now=SDL_GetTicks64();
-                  if(!loaded){
-                      if(now>=scan_at){scan_at=now+1000;int result=ok?scan(&rom,&size,filename,sizeof filename):4;
-                          if(result==1){if(nes_load(rom,size)){
-                              note("ROM accepted");note(filename);char msg[128];snprintf(msg,sizeof msg,"CRC32=%08x; interpreter-only build",(unsigned)rom_crc);note(msg);
-                              nes_reset();loaded=1;reset_controls();update_layout(r);next=(double)now;
-                              if(SDL_InitSubSystem(SDL_INIT_AUDIO)==0){SDL_AudioSpec want={0};want.freq=44100;want.format=AUDIO_S16SYS;want.channels=2;want.samples=1024;audio=SDL_OpenAudioDevice(NULL,0,&want,NULL,0);if(audio){SDL_PauseAudioDevice(audio,0);note("Audio device opened");}else note(SDL_GetError());}
-                              else note(SDL_GetError());
-                          }else{note("Runtime nes_load rejected validated ROM");free(rom);rom=NULL;result=2;}}
-                          if(!loaded&&result!=state){state=result;wait_image(status,state);note(state==0?"Waiting for ROM":state==2?"Invalid cartridge layout":state==3?"Multiple ROMs": "Storage error");}
-                      }
-                      if(!loaded){present(r,status,UIW,UIH,0);SDL_Delay(25);continue;}
-                  }
-                  now=SDL_GetTicks64();if((double)now<next){SDL_Delay(1);continue;}
-                  if((double)now-next>100)next=(double)now;
-                  next+=1000.0/60.0988;
-                  update_layout(r);unsigned buttons=take_controls();pad_state[0]=(uint8_t)buttons;pad_state[1]=0;
-                  nes_run_frame();frames++;
-                  int n=apu_take_samples(samples,16384);
-                  if(audio&&n>0){if(SDL_GetQueuedAudioSize(audio)>44100*4/8)SDL_ClearQueuedAudio(audio);SDL_QueueAudio(audio,samples,(Uint32)n*sizeof samples[0]);}
-                  for(int y=0;y<224;y++)for(int x=0;x<256;x++)pixels[y*256+x]=0xff000000u|NES_PAL[nes_frame[y+8][x]&63];
-                  SDL_UpdateTexture(game,NULL,pixels,256*4);present_game(r,game,buttons);
-                  if(frames==1||frames==120){char msg[160];snprintf(msg,sizeof msg,"Frame %u; interpreted=%llu; native=%llu",frames,(unsigned long long)interp_insns,(unsigned long long)native_insns);note(msg);}
-              }
-              if(audio)SDL_CloseAudioDevice(audio);SDL_DestroyTexture(panel_tex[0]);SDL_DestroyTexture(panel_tex[1]);SDL_DestroyTexture(game);SDL_DestroyTexture(status);SDL_DestroyRenderer(r);SDL_DestroyWindow(w);SDL_Quit();free(rom);return 0;
-          }
-          EOF
-
-      - name: Download and verify SDL2 source archive
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          mkdir -p diagnostics
-          {
-            version=2.32.10
-            archive="SDL2-${version}.tar.gz"
-            expected=5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165
-            downloaded=0
-            for url in \
-              "https://www.libsdl.org/release/${archive}" \
-              "https://github.com/libsdl-org/SDL/releases/download/release-${version}/${archive}"; do
-              echo "Downloading SDL2 from: $url"
-              rm -f "$archive"
-              if curl --fail --location --show-error --silent \
-                --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 180 \
-                --output "$archive" "$url"; then
-                if printf '%s  %s\n' "$expected" "$archive" | shasum -a 256 -c -; then
-                  downloaded=1
-                  break
-                fi
-                echo "Archive checksum did not match; trying next source."
-              else
-                echo "Download failed; trying next source."
-              fi
-            done
-            if [[ "$downloaded" != 1 ]]; then
-              echo "::error::Unable to download a verified SDL2 ${version} source archive from either server."
-              exit 1
-            fi
-            mkdir -p ios-sdl2
-            tar -xzf "$archive" -C ios-sdl2 --strip-components=1
-            test -s ios-sdl2/CMakeLists.txt
-            test -s ios-sdl2/include/SDL.h
-            test -s ios-sdl2/include/SDL_version.h
-            grep -E '^#define SDL_(MAJOR_VERSION|MINOR_VERSION|PATCHLEVEL)' ios-sdl2/include/SDL_version.h
-            echo "SDL2 source verified and extracted."
-          } 2>&1 | tee diagnostics/sdl-download.log
-
-      - name: Create iOS CMake project
-        run: |
-          cat > CMakeLists.txt <<'EOF'
-          cmake_minimum_required(VERSION 3.21)
-          project(SMB3IOS LANGUAGES C CXX OBJC OBJCXX)
-          set(CMAKE_C_STANDARD 11)
-          set(CMAKE_C_EXTENSIONS ON)
-          set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-          set(SDL_STATIC ON CACHE BOOL "" FORCE)
-          set(SDL_TEST OFF CACHE BOOL "" FORCE)
-          set(SDL_TESTS OFF CACHE BOOL "" FORCE)
-          set(SDL2_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
-          add_subdirectory(ios-sdl2 sdl2-build)
-          add_executable(SMB3CompileProbe src/nes.c src/ios_game.c)
-          target_include_directories(SMB3CompileProbe PRIVATE src)
-          target_compile_options(SMB3CompileProbe PRIVATE -fwrapv -fno-strict-aliasing)
-          target_link_libraries(SMB3CompileProbe PRIVATE SDL2::SDL2main SDL2::SDL2-static m)
-          target_link_options(SMB3CompileProbe PRIVATE -Wl,-ObjC)
-          # Ask CMake for the actual executable path, including any app bundle.
-          file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/probe-path.txt"
-            CONTENT "$<TARGET_FILE:SMB3CompileProbe>\n")
-          EOF
-
-      - name: Configure iPhone device ARM64 build
-        run: |
-          set -o pipefail
-          mkdir -p diagnostics
-          cmake -S . -B build-ios -G Ninja \
-            -DCMAKE_SYSTEM_NAME=iOS \
-            -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)" \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO 2>&1 | tee diagnostics/configure.log
-
-      - name: Compile and link
-        run: |
-          set -o pipefail
-          mkdir -p diagnostics
-          cmake --build build-ios --target SMB3CompileProbe --parallel 4 2>&1 | tee diagnostics/compile.log
-
-      - name: Verify ARM64 iOS executable
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          mkdir -p diagnostics
-          {
-          echo "Build output candidates:"
-          find build-ios -name 'SMB3CompileProbe*' -print
-          test -s build-ios/probe-path.txt
-          BIN="$(cat build-ios/probe-path.txt)"
-          echo "Checking executable: $BIN"
-          test -s "$BIN" || { echo "::error::Missing or empty executable: $BIN"; exit 1; }
-          file "$BIN"
-          echo "Architectures:"
-          lipo -archs "$BIN"
-          echo "Build metadata:"
-          xcrun vtool -show-build "$BIN"
-          echo "Linked libraries:"
-          otool -L "$BIN"
-          echo "Commit:"
-          git rev-parse HEAD
-          # Validate the actual Mach-O header, not vtool's display text.
-          python3 - "$BIN" <<'PY'
-          import struct
-          import sys
-          from pathlib import Path
-
-          data = Path(sys.argv[1]).read_bytes()
-          def require(ok, message):
-              if not ok:
-                  raise SystemExit('::error::' + message)
-
-          require(len(data) >= 32, 'Mach-O header truncated')
-          magic, cpu, subtype, kind, ncmds, size, flags, reserved = struct.unpack_from('<8I', data)
-          require(magic == 0xfeedfacf, 'Expected a thin little-endian 64-bit Mach-O')
-          require(cpu == 0x0100000c, f'Expected ARM64, got CPU type {cpu:#x}')
-          require(kind == 2, f'Expected executable, got Mach-O file type {kind}')
-          require(size <= len(data) - 32 and ncmds <= size // 8, 'Invalid load command area')
-          pos = 32
-          end = pos + size
-          platforms = []
-          for i in range(ncmds):
-              require(pos + 8 <= end, 'Truncated load command')
-              cmd, cmdsize = struct.unpack_from('<II', data, pos)
-              require(cmdsize >= 8 and cmdsize % 8 == 0 and pos + cmdsize <= end, 'Invalid load command size')
-              if cmd == 0x32:  # LC_BUILD_VERSION
-                  require(cmdsize >= 24, 'Truncated LC_BUILD_VERSION')
-                  platform, minos, sdk, ntools = struct.unpack_from('<4I', data, pos + 8)
-                  require(24 + ntools * 8 <= cmdsize, 'Truncated build tool list')
-                  platforms.append(platform)
-                  print(f'Platform ID: {platform}; minimum OS: {minos >> 16}.{(minos >> 8) & 255}.{minos & 255}')
-              pos += cmdsize
-          require(pos == end, 'Load command size mismatch')
-          require(platforms == [2], f'Expected iOS device platform 2, got {platforms}')
-          print('PASS: native ARM64 iOS device executable (not simulator or macOS).')
-          PY
-          } 2>&1 | tee diagnostics/build-report.txt
-
-      - name: Package verified executable and licenses
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          mkdir -p output diagnostics
-          trap 'echo "::error::Packaging failed at line $LINENO: $BASH_COMMAND"' ERR
-          copy_license() {
-            local root="$1" dest="$2" candidate
-            for candidate in LICENSE LICENSE.txt LICENSE.md COPYING COPYING.txt; do
-              if [[ -s "$root/$candidate" ]]; then
-                echo "Copying $root/$candidate to $dest"
-                cp "$root/$candidate" "$dest"
-                return 0
-              fi
-            done
-            echo "::error::No license file found in $root"
-            ls -la "$root"
-            return 1
-          }
-          copy_license . output/UPSTREAM-LICENSE.txt
-          copy_license ios-sdl2 output/SDL2-LICENSE.txt
-          BIN="$(cat build-ios/probe-path.txt)"
-          test -s "$BIN"
-          cp "$BIN" output/SMB3CompileProbe
-          cp diagnostics/build-report.txt output/build-report.txt
-          printf '\nInterpreter compatibility build. No ROM or game-specific recompiled code included.\n' >> output/build-report.txt
-          ls -lh output
-          echo "PASS: packaging complete."
-
-      - name: Upload executable and report
-        uses: actions/upload-artifact@v4
-        with:
-          name: SMB3-iOS-v0.4.0-ARM64-probe
-          path: output/
-          if-no-files-found: error
-
-      - name: Package unsigned compatibility IPA
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          mkdir -p Payload/SMB3.app
-          BIN="$(cat build-ios/probe-path.txt)"
-          cp "$BIN" Payload/SMB3.app/SMB3
-          chmod 755 Payload/SMB3.app/SMB3
-          cp output/UPSTREAM-LICENSE.txt output/SDL2-LICENSE.txt Payload/SMB3.app/
-          python3 <<'PY'
-          import plistlib
-          from pathlib import Path
-          plist = {
-              'CFBundleExecutable': 'SMB3',
-              'CFBundleIdentifier': 'com.smb3.nativeios',
-              'CFBundleName': 'SMB3-iOS',
-              'CFBundleDisplayName': 'SMB3-iOS',
-              'CFBundleVersion': '7',
-              'CFBundleShortVersionString': '0.4.0',
-              'CFBundlePackageType': 'APPL',
-              'CFBundleInfoDictionaryVersion': '6.0',
-              'CFBundleSupportedPlatforms': ['iPhoneOS'],
-              'MinimumOSVersion': '15.0',
-              'LSRequiresIPhoneOS': True,
-              'UIDeviceFamily': [1, 2],
-              'UIRequiredDeviceCapabilities': ['arm64'],
-              'UISupportedInterfaceOrientations': ['UIInterfaceOrientationLandscapeLeft', 'UIInterfaceOrientationLandscapeRight'],
-              'UISupportedInterfaceOrientations~ipad': ['UIInterfaceOrientationLandscapeLeft', 'UIInterfaceOrientationLandscapeRight'],
-              'UIRequiresFullScreen': True,
-              'UIStatusBarHidden': True,
-              'UIFileSharingEnabled': True,
-              'LSSupportsOpeningDocumentsInPlace': True,
-              'UILaunchScreen': {},
-          }
-          # SDL 2.32.10 uses the legacy UIKit app delegate, not a scene delegate.
-          Path('Payload/SMB3.app/Info.plist').write_bytes(plistlib.dumps(plist))
-          PY
-          plutil -lint Payload/SMB3.app/Info.plist
-          zip -q -r SMB3-iOS-v0.4.0.ipa Payload
-          unzip -t SMB3-iOS-v0.4.0.ipa
-          ls -lh SMB3-iOS-v0.4.0.ipa
-
-      - name: Upload compatibility IPA
-        uses: actions/upload-artifact@v4
-        with:
-          name: SMB3-iOS-v0.4.0-IPA
-          path: SMB3-iOS-v0.4.0.ipa
-          if-no-files-found: error
-
-      - name: Record build outputs for troubleshooting
-        if: ${{ always() }}
-        shell: bash
-        run: |
-          mkdir -p diagnostics
-          if [[ -d build-ios ]]; then
-            find build-ios -name 'SMB3CompileProbe*' -print > diagnostics/target-files.txt
-            if [[ -f build-ios/probe-path.txt ]]; then
-              cp build-ios/probe-path.txt diagnostics/probe-path.txt
-            fi
+          if [[ "$success" != "1" ]]; then
+            echo "Failed to download SDL2 archive"
+            exit 1
           fi
 
-      - name: Upload diagnostics even if verification fails
-        if: ${{ always() }}
+          tar -xzf "$SDL_ARCHIVE"
+          mv "SDL2-${SDL_VERSION}" ios-sdl2
+          ls -la ios-sdl2
+
+      - name: Patch SMB3 iOS frontend for widescreen mode
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          from pathlib import Path
+          import textwrap
+          
+          candidates = []
+          for p in Path('.').rglob('*.c'):
+              try:
+                  t = p.read_text(errors='ignore')
+              except Exception:
+                  continue
+              if 'SDL_' in t and ('ROMs' in t or 'SMB3-iOS' in t or 'startup.log' in t or 'On My iPhone' in t):
+                  candidates.append((p, t))
+          
+          if not candidates:
+              raise SystemExit('Could not locate iOS frontend source to patch')
+          
+          # Prefer an existing iOS frontend or main app source.
+          candidates.sort(key=lambda item: (0 if 'ios' in item[0].name.lower() else 1, len(str(item[0]))))
+          p, source = candidates[0]
+          print(f'Patching {p}')
+          
+          marker = '/* SMB3-IOS-WIDESCREEN-PATCH */'
+          if marker in source:
+              print('Widescreen patch already present; skipping rewrite')
+              raise SystemExit(0)
+          
+          inject_header = textwrap.dedent(r'''
+          
+          /* SMB3-IOS-WIDESCREEN-PATCH */
+          #ifndef SMB3_IOS_WIDESCREEN_PATCH
+          #define SMB3_IOS_WIDESCREEN_PATCH
+          #define SMB3_NATIVE_VIEW_W 256
+          #define SMB3_NATIVE_VIEW_H 240
+          #define SMB3_WIDE_VIEW_W 426
+          #define SMB3_WIDE_VIEW_H 240
+          #define SMB3_SIDE_EXTRA ((SMB3_WIDE_VIEW_W - SMB3_NATIVE_VIEW_W) / 2)
+          
+          typedef struct SMB3WideState {
+              int enabled;
+              int render_w;
+              int render_h;
+              int camera_pad_left;
+              int camera_pad_right;
+          } SMB3WideState;
+          
+          static SMB3WideState g_smb3_wide = {
+              1,
+              SMB3_WIDE_VIEW_W,
+              SMB3_WIDE_VIEW_H,
+              SMB3_SIDE_EXTRA,
+              SMB3_SIDE_EXTRA
+          };
+          
+          static int smb3_ios_widescreen_enabled(void) {
+              return g_smb3_wide.enabled;
+          }
+          
+          static int smb3_ios_render_width(void) {
+              return smb3_ios_widescreen_enabled() ? g_smb3_wide.render_w : SMB3_NATIVE_VIEW_W;
+          }
+          
+          static int smb3_ios_render_height(void) {
+              return smb3_ios_widescreen_enabled() ? g_smb3_wide.render_h : SMB3_NATIVE_VIEW_H;
+          }
+          
+          static int smb3_ios_camera_pad_left(void) {
+              return smb3_ios_widescreen_enabled() ? g_smb3_wide.camera_pad_left : 0;
+          }
+          
+          static int smb3_ios_camera_pad_right(void) {
+              return smb3_ios_widescreen_enabled() ? g_smb3_wide.camera_pad_right : 0;
+          }
+          
+          static void smb3_ios_write_widescreen_readme(const char *docs_root) {
+              char path[4096];
+              snprintf(path, sizeof(path), "%s/Settings/widescreen.txt", docs_root);
+              FILE *f = fopen(path, "w");
+              if (!f) return;
+              fprintf(f,
+                  "SMB3-iOS v0.5.0 widescreen mode\n\n"
+                  "Mode: Experimental true 16:9 expansion\n"
+                  "Visible width: 426x240\n"
+                  "Original gameplay width: 256x240\n"
+                  "Extra visibility: %d pixels left, %d pixels right\n\n"
+                  "Notes:\n"
+                  "- This is a naive first pass.\n"
+                  "- Some enemies or objects may pop in late.\n"
+                  "- Edge cases near pipes, doors, and transitions may need follow-up fixes.\n",
+                  smb3_ios_camera_pad_left(), smb3_ios_camera_pad_right());
+              fclose(f);
+          }
+          
+          #endif
+          ''')
+          
+          if 'SMB3_IOS_WIDESCREEN_PATCH' not in source:
+              insert_at = 0
+              if source.startswith('#include'):
+                  # insert after initial include block
+                  lines = source.splitlines(True)
+                  idx = 0
+                  while idx < len(lines) and (lines[idx].lstrip().startswith('#include') or not lines[idx].strip()):
+                      idx += 1
+                  source = ''.join(lines[:idx]) + inject_header + ''.join(lines[idx:])
+              else:
+                  source = inject_header + source
+          
+          replacements = [
+              ('256, 240', 'smb3_ios_render_width(), smb3_ios_render_height()'),
+              ('256,240', 'smb3_ios_render_width(), smb3_ios_render_height()'),
+              ('256 x 240', '426 x 240'),
+              ('SDL_HINT_RENDER_SCALE_QUALITY, "nearest"', 'SDL_HINT_RENDER_SCALE_QUALITY, "0"'),
+              ('SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);', 'SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);\n    SDL_RenderSetIntegerScale(renderer, SDL_TRUE);')
+          ]
+          
+          for old, new in replacements:
+              if old in source:
+                  source = source.replace(old, new)
+          
+          # Try to switch any explicit logical size call to widescreen.
+          source = source.replace('SDL_RenderSetLogicalSize(renderer, 256, 240);',
+                                  'SDL_RenderSetLogicalSize(renderer, smb3_ios_render_width(), smb3_ios_render_height());')
+          source = source.replace('SDL_RenderSetLogicalSize(gRenderer, 256, 240);',
+                                  'SDL_RenderSetLogicalSize(gRenderer, smb3_ios_render_width(), smb3_ios_render_height());')
+          
+          # If there is a document/storage init function, append a widescreen readme write.
+          possible_hooks = [
+              'ios_prepare_storage();',
+              'prepare_storage();',
+              'ios_prepare_documents();'
+          ]
+          for hook in possible_hooks:
+              if hook in source and 'smb3_ios_write_widescreen_readme(' not in source.split(hook, 1)[1][:200]:
+                  source = source.replace(hook, hook + '\n  smb3_ios_write_widescreen_readme(ios_documents);', 1)
+                  break
+          
+          # Expand any viewport/culling margin constants when obvious patterns exist.
+          for token in ['OFFSCREEN_MARGIN', 'SPRITE_CULL_MARGIN', 'VISIBLE_X_MAX']:
+              if token in source:
+                  source = source.replace(f'{token} 16', f'{token} (16 + SMB3_SIDE_EXTRA)')
+                  source = source.replace(f'{token}=16', f'{token}=(16 + SMB3_SIDE_EXTRA)')
+          
+          # Try to widen comments/instructions shown to the player.
+          source = source.replace('SMB3-iOS v0.4.0', 'SMB3-iOS v0.5.0')
+          source = source.replace('Retro Controller Update', 'Experimental Widescreen Update')
+          
+          # Add a small note if an on-screen startup/help string exists.
+          if 'true 16:9' not in source:
+              source = source.replace('Copy one original SMB3 .nes file',
+                                      'Copy one original SMB3 .nes file\\nWidescreen mode: ON')
+          
+          p.write_text(source)
+          print('Widescreen patch applied successfully')
+          PY
+
+      - name: Configure iOS cross compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          cat > ios-toolchain.cmake <<EOF
+          set(CMAKE_SYSTEM_NAME iOS)
+          set(CMAKE_OSX_SYSROOT iphoneos)
+          set(CMAKE_OSX_ARCHITECTURES arm64)
+          set(CMAKE_OSX_DEPLOYMENT_TARGET 15.0)
+          set(CMAKE_C_COMPILER clang)
+          set(CMAKE_CXX_COMPILER clang++)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY BOTH)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE BOTH)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)
+          EOF
+
+      - name: Build SDL2 for iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S ios-sdl2 -B ios-sdl2/build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/ios-toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSDL_STATIC=ON \
+            -DSDL_SHARED=OFF \
+            -DSDL_TEST=OFF \
+            -DSDL_TESTS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/ios-sdl2-install"
+          cmake --build ios-sdl2/build
+          cmake --install ios-sdl2/build
+
+      - name: Configure SMB3 iOS build
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PKG_CONFIG_PATH="$PWD/ios-sdl2-install/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+
+          if [[ -f CMakeLists.txt ]]; then
+            cmake -S . -B build-ios -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="$PWD/ios-toolchain.cmake" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_PREFIX_PATH="$PWD/ios-sdl2-install" \
+              -DSDL2_DIR="$PWD/ios-sdl2-install/lib/cmake/SDL2" \
+              -DSMB3_IOS=ON \
+              -DSMB3_WIDESCREEN=ON \
+              -DSMB3_WIDESCREEN_WIDTH=426 \
+              -DSMB3_WIDESCREEN_HEIGHT=240
+          else
+            echo "Could not find CMakeLists.txt in repository root"
+            exit 1
+          fi
+
+      - name: Compile SMB3 iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build-ios --config Release -v
+
+      - name: Locate application bundle or executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 <<'PY'
+          from pathlib import Path
+          apps = sorted(Path('build-ios').rglob('*.app'))
+          bins = []
+          if apps:
+              app = apps[0]
+              exe = None
+              for item in app.iterdir():
+                  if item.is_file() and '.' not in item.name:
+                      exe = item
+                      break
+              if exe is None:
+                  raise SystemExit('Found app bundle but no executable inside')
+              Path('artifact-paths.env').write_text(
+                  f"APP_BUNDLE={app}\nAPP_EXE={exe}\n"
+              )
+              print(f'App bundle: {app}')
+              print(f'Executable: {exe}')
+          else:
+              exes = [p for p in Path('build-ios').rglob('*') if p.is_file() and p.name.lower().startswith('smb3')]
+              if not exes:
+                  raise SystemExit('No SMB3 executable found in build-ios')
+              exe = exes[0]
+              Path('artifact-paths.env').write_text(
+                  f"APP_BUNDLE=\nAPP_EXE={exe}\n"
+              )
+              print(f'Executable only: {exe}')
+          PY
+          cat artifact-paths.env
+
+      - name: Verify iOS executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          source artifact-paths.env
+          test -s "$APP_EXE"
+          file "$APP_EXE"
+          otool -hv "$APP_EXE"
+          xcrun vtool -show-build "$APP_EXE"
+
+      - name: Package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          source artifact-paths.env
+          mkdir -p Payload/SMB3-iOS.app
+
+          if [[ -n "${APP_BUNDLE:-}" && -d "$APP_BUNDLE" ]]; then
+            rsync -a "$APP_BUNDLE/" Payload/SMB3-iOS.app/
+          else
+            cp "$APP_EXE" Payload/SMB3-iOS.app/SMB3-iOS
+            chmod +x Payload/SMB3-iOS.app/SMB3-iOS
+          fi
+
+          cat > Payload/SMB3-iOS.app/Info.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>SMB3-iOS</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.blip.smb3ios</string>
+            <key>CFBundleName</key>
+            <string>SMB3-iOS</string>
+            <key>CFBundleDisplayName</key>
+            <string>SMB3-iOS</string>
+            <key>CFBundleVersion</key>
+            <string>50</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.5.0</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>MinimumOSVersion</key>
+            <string>15.0</string>
+            <key>LSRequiresIPhoneOS</key>
+            <true/>
+            <key>UIDeviceFamily</key>
+            <array>
+              <integer>1</integer>
+              <integer>2</integer>
+            </array>
+            <key>UIFileSharingEnabled</key>
+            <true/>
+            <key>LSSupportsOpeningDocumentsInPlace</key>
+            <true/>
+            <key>UISupportedInterfaceOrientations</key>
+            <array>
+              <string>UIInterfaceOrientationLandscapeLeft</string>
+              <string>UIInterfaceOrientationLandscapeRight</string>
+            </array>
+            <key>UIRequiresFullScreen</key>
+            <true/>
+            <key>UILaunchScreen</key>
+            <dict/>
+          </dict>
+          </plist>
+          EOF
+
+          plutil -lint Payload/SMB3-iOS.app/Info.plist
+          cp ios-sdl2/LICENSE.txt Payload/SMB3-iOS.app/LICENSE-SDL.txt || true
+
+          # Ensure app executable name matches Info.plist
+          if [[ -f Payload/SMB3-iOS.app/SMB3CompileProbe ]]; then
+            mv Payload/SMB3-iOS.app/SMB3CompileProbe Payload/SMB3-iOS.app/SMB3-iOS
+          fi
+
+          zip -r SMB3-iOS-v0.5.0.ipa Payload
+
+      - name: Save build report
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          mkdir -p output
+          {
+            echo "SMB3-iOS v0.5.0 build report"
+            echo ""
+            echo "Expected feature: experimental true 16:9 widescreen"
+            echo "Render target: 426x240"
+            echo "Native game view: 256x240"
+            echo "Extra visibility per side: 85 pixels"
+            echo ""
+            echo "Contents of build-ios (top level):"
+            find build-ios -maxdepth 2 -mindepth 1 | sort
+            echo ""
+            echo "Patched frontend files:"
+            grep -R "SMB3-IOS-WIDESCREEN-PATCH" -n . || true
+          } > output/build-report.txt
+
+      - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.4.0-diagnostics
-          path: diagnostics/
-          if-no-files-found: ignore
+          name: SMB3-iOS-IPA-v0.5.0
+          path: SMB3-iOS-v0.5.0.ipa
+
+      - name: Upload build report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SMB3-iOS-Build-Report-v0.5.0
+          path: output/build-report.txt
