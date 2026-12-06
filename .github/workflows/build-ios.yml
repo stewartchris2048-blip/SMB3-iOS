@@ -1,4 +1,4 @@
-name: Build SMB3 iOS v0.1.1
+name: Build SMB3 iOS v0.1.2
 
 on:
   workflow_dispatch:
@@ -123,6 +123,9 @@ jobs:
           target_compile_options(SMB3CompileProbe PRIVATE -fwrapv -fno-strict-aliasing)
           target_link_libraries(SMB3CompileProbe PRIVATE SDL2::SDL2main SDL2::SDL2-static m)
           target_link_options(SMB3CompileProbe PRIVATE -Wl,-ObjC)
+          # Ask CMake for the actual executable path, including any app bundle.
+          file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/probe-path.txt"
+            CONTENT "$<TARGET_FILE:SMB3CompileProbe>\n")
           EOF
 
       - name: Configure iPhone device ARM64 build
@@ -149,9 +152,11 @@ jobs:
         run: |
           set -Eeuo pipefail
           mkdir -p diagnostics
-          exec > >(tee -a diagnostics/build-report.txt) 2>&1
-          trap 'echo "::error::Verification failed at line $LINENO: $BASH_COMMAND"' ERR
-          BIN=build-ios/SMB3CompileProbe
+          {
+          echo "Build output candidates:"
+          find build-ios -name 'SMB3CompileProbe*' -print
+          test -s build-ios/probe-path.txt
+          BIN="$(cat build-ios/probe-path.txt)"
           echo "Checking executable: $BIN"
           test -s "$BIN" || { echo "::error::Missing or empty executable: $BIN"; exit 1; }
           file "$BIN"
@@ -198,13 +203,13 @@ jobs:
           require(platforms == [2], f'Expected iOS device platform 2, got {platforms}')
           print('PASS: native ARM64 iOS device executable (not simulator or macOS).')
           PY
+          } 2>&1 | tee diagnostics/build-report.txt
 
       - name: Package verified executable and licenses
         shell: bash
         run: |
           set -Eeuo pipefail
           mkdir -p output diagnostics
-          exec > >(tee -a diagnostics/package-report.txt) 2>&1
           trap 'echo "::error::Packaging failed at line $LINENO: $BASH_COMMAND"' ERR
           copy_license() {
             local root="$1" dest="$2" candidate
@@ -221,7 +226,9 @@ jobs:
           }
           copy_license . output/UPSTREAM-LICENSE.txt
           copy_license ios-sdl2 output/SDL2-LICENSE.txt
-          cp build-ios/SMB3CompileProbe output/SMB3CompileProbe
+          BIN="$(cat build-ios/probe-path.txt)"
+          test -s "$BIN"
+          cp "$BIN" output/SMB3CompileProbe
           cp diagnostics/build-report.txt output/build-report.txt
           printf '\nSynthetic test fixture only. Not a playable SMB3 port or installable IPA.\n' >> output/build-report.txt
           ls -lh output
@@ -230,14 +237,26 @@ jobs:
       - name: Upload compile probe and report
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.1.1-ARM64-probe
+          name: SMB3-iOS-v0.1.2-ARM64-probe
           path: output/
           if-no-files-found: error
+
+      - name: Record build outputs for troubleshooting
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p diagnostics
+          if [[ -d build-ios ]]; then
+            find build-ios -name 'SMB3CompileProbe*' -print > diagnostics/target-files.txt
+            if [[ -f build-ios/probe-path.txt ]]; then
+              cp build-ios/probe-path.txt diagnostics/probe-path.txt
+            fi
+          fi
 
       - name: Upload diagnostics even if verification fails
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: SMB3-iOS-v0.1.1-diagnostics
+          name: SMB3-iOS-v0.1.2-diagnostics
           path: diagnostics/
           if-no-files-found: ignore
